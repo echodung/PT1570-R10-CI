@@ -349,6 +349,9 @@ jobs:
         env:
           ASSETS: ${{ github.workspace }}
           WRT: ${{ env.BUILD_ROOT }}/openwrt
+          # 双 workflow 仓库里 preflight 的 find|head 会撞到 crysister 版文件，
+          # 显式指定被审计对象（run 51606208084 教训）
+          WF_FILE: Build-PT1570-R10.yml
         run: bash "$GITHUB_WORKSPACE/scripts/preflight.sh"
 
       # =========================================================

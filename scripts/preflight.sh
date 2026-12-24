@@ -18,7 +18,13 @@ sec()  { echo "=== $* ==="; }
 sec "1. 项目结构完整性"
 # workflow 文件名不写死：用户可能在网页上传时改名（如 "Build PT1570-R10.yml"），
 # GitHub 不在乎文件名，只要内容对即可 —— 按"目录里至少一个 yml"检查。
-WF=$(find .github/workflows -maxdepth 1 -name '*.yml' -o -maxdepth 1 -name '*.yaml' 2>/dev/null | head -1)
+# 但双 workflow 时代 find|head 会撞上另一个文件（run 51606208084 实锤：
+# 审到 crysister 版 workflow,19 条误报）——调用方 workflow 用 WF_FILE 显式指定。
+WF=${WF_FILE:-$(find .github/workflows -maxdepth 1 -name '*.yml' -o -maxdepth 1 -name '*.yaml' 2>/dev/null | head -1)}
+# WF_FILE 允许两种形态：仓库根相对路径，或裸文件名（只给名字时按 .github/workflows/ 解析）
+if [ -n "$WF" ] && [ ! -f "$WF" ] && [ -f ".github/workflows/$WF" ]; then
+  WF=".github/workflows/$WF"
+fi
 for f in diy-part1.sh diy-part2.sh \
          configs/youhua_pt1570-r10.config \
          scripts/apply-board.sh scripts/overlay-wifi-driver.sh \
