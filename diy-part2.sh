@@ -332,14 +332,25 @@ test -f target/linux/rtl9617c/dts/rtl9617c-pt1570-r10.dts \
   || fail "DTS 缺失"
 echo "  OK   DTS + image/Makefile + platform.sh"
 
-# 空配置 defconfig 会把上游默认 target 的包写成显式 =y（污染源），反向断言
-for bad in kmod-mac80211 kmod-cfg80211 kmod-mt7915e kmod-mt76-core \
-           wpad-basic-mbedtls mt7981-wo-firmware eip197-mini-firmware; do
+# 空配置 defconfig 会把上游默认 target 的包写成显式 =y（污染源），反向断言。
+# mediatek 系无论如何都是残留；mac80211/cfg80211/wpad 在注入 kmod-rtl9617c-wfo
+# 时是正当传递依赖（wfo 硬依赖 kmod-rtw89 → mac80211 栈，run 51604535395 实锤
+# 被旧断言误杀），只在无 WFO 时才视为污染。
+for bad in kmod-mt7915e kmod-mt76-core mt7981-wo-firmware eip197-mini-firmware; do
   if grep -qE "^CONFIG_PACKAGE_${bad}=(y|m)$" .config; then
     fail "检测到污染包 ${bad}（默认 target 的包残留）"
   fi
 done
-echo "  OK   无 mediatek/openwrt_one 残留包"
+if ! grep -qE '^CONFIG_PACKAGE_kmod-rtl9617c-wfo=y$' .config; then
+  for bad in kmod-mac80211 kmod-cfg80211 wpad-basic-mbedtls; do
+    if grep -qE "^CONFIG_PACKAGE_${bad}=(y|m)$" .config; then
+      fail "检测到污染包 ${bad}（默认 target 的包残留）"
+    fi
+  done
+  echo "  OK   无 mediatek/openwrt_one 残留包"
+else
+  echo "  OK   无 mediatek/openwrt_one 残留包（WFO 注入态：mac80211 栈视为正当依赖）"
+fi
 
 # WiFi 驱动 overlay 核验：PE 头必须是已 revert 的参考版（4076 words）
 DST=target/linux/rtl9617c/files-6.18/drivers/net/wireless/realtek/rtl_ax_ap
