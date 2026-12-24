@@ -246,6 +246,16 @@ jobs:
       - name: Update and install feeds
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
         run: |
+          # feeds 缓存保存的是 chmod 收敛后的工作树——git 视角=模式变更=脏。
+          # 上游 feed 一更新同名文件，update 的 pull 就会拒合并（run 51601492016 实锤）。
+          # update 前先归零：checkout 恢复内容，core.fileMode 让 git 无视模式差异；
+          # chmod 收敛在 update/install 之后还会再做一遍，语义不丢。
+          for d in feeds/*/; do
+            if [ -e "$d/.git" ]; then
+              git -C "$d" config core.fileMode false 2>/dev/null || true
+              git -C "$d" checkout -- . 2>/dev/null || true
+            fi
+          done
           ./scripts/feeds update -a
           # rtl9617c feed 是"submodule 聚合仓"：12 个组件各自是独立 git 仓库。
           # git clone 不遵守 submodule.recurse，feeds update 只 pull 不 init——

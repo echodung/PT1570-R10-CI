@@ -116,9 +116,11 @@ jobs:
           ln -sfn "$BUILD_ROOT/openwrt" "$GITHUB_WORKSPACE/openwrt"
 
           # 结构断言：taurus target + R10-4GE profile 必须在
-          test -f target/linux/rtl9617c/taurus/target.mk || {
-            echo "::error::target/linux/rtl9617c/taurus/target.mk 不存在（target 布局变了？）"; exit 1; }
-          grep -rq "youhua_pt1570_r10_4ge" target/linux/rtl9617c/image/ || {
+          # （上游 d9d93162b 已把 target/linux/rtl9617c 改名 target/linux/taurus，
+          #   BOARD=taurus SUBTARGET=generic；此处断言的是改名后的新布局）
+          test -f target/linux/taurus/target.mk || {
+            echo "::error::target/linux/taurus/target.mk 不存在（target 布局又变了？）"; exit 1; }
+          grep -rq "youhua_pt1570_r10_4ge" target/linux/taurus/image/ || {
             echo "::error::image 目录里找不到 youhua_pt1570_r10_4ge profile"; exit 1; }
           echo "source: $(git rev-parse HEAD)"
 
@@ -183,6 +185,16 @@ jobs:
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
         run: |
           set -e
+          # feeds 缓存保存的是 chmod 收敛后的工作树——git 视角=模式变更=脏。
+          # 上游 feed 一更新同名文件，update 的 pull 就会拒合并（构建 B run 51601492016 实锤）。
+          # update 前先归零：checkout 恢复内容，core.fileMode 让 git 无视模式差异；
+          # chmod 收敛在 update/install 之后还会再做一遍，语义不丢。
+          for d in feeds/*/; do
+            if [ -e "$d/.git" ]; then
+              git -C "$d" config core.fileMode false 2>/dev/null || true
+              git -C "$d" checkout -- . 2>/dev/null || true
+            fi
+          done
           ./scripts/feeds update -a
           # rtl9617c feed 是"submodule 聚合仓"：12 个组件各自是独立 git 仓库。
           # git clone 不遵守 submodule.recurse，feeds update 只 pull 不 init——
