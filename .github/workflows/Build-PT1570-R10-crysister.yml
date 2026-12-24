@@ -214,9 +214,14 @@ jobs:
           chmod -R go-w feeds/luci feeds/packages 2>/dev/null || true
           find feeds/luci -path '*/root/usr/share/rpcd/ucode/*' -type f -exec chmod 0755 {} + 2>/dev/null || true
           find feeds/luci -path '*/root/usr/share/rpcd/acl.d/*.json' -type f -exec chmod 0644 {} + 2>/dev/null || true
-          # feed 索引自愈断言：PE 驱动包必须已注册，否则后面全白编
-          ./scripts/feeds list | grep -qx 'rtl9617c-pe-offload' || {
-            echo "::error::feeds 里没有 rtl9617c-pe-offload（submodule 未展开？）"; exit 1; }
+          # feed 索引断言：install -a 会把 feed 包 symlink 进 package/feeds/<feed>/，
+          # 按 symlink 存在性断言比 `feeds list`（列的是 feed 名非包名，run
+          # 51603560322 实锤 install 成功后仍被旧断言误杀）可靠。
+          test -e package/feeds/rtl9617c/rtl9617c-pe-offload || {
+            echo "::error::package/feeds/rtl9617c/rtl9617c-pe-offload 不存在（submodule 未展开？）"
+            ls package/feeds/ 2>/dev/null || true
+            ls package/feeds/rtl9617c/ 2>/dev/null || true
+            exit 1; }
           echo "FEEDS_OK"
 
       - name: Load config (crysister-pt1570-r10.config)
