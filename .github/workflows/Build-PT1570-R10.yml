@@ -256,6 +256,12 @@ jobs:
               git -C "$d" checkout -- . 2>/dev/null || true
             fi
           done
+          # PE/WFO 包只活在 crysister 的 rtl9617c-packages feed——lyq1996 钉版树
+          # (20b4cf44) 的 feeds.conf.default 只有五个官方 feed，实测无此条
+          # （run 51602714915：断言死，日志无 "Updating feed 'rtl9617c'"）。
+          # 两包 DEPENDS 均 @(TARGET_taurus||TARGET_rtl9617c)，作者显式兼容本树。
+          grep -q '^src-git rtl9617c ' feeds.conf.default 2>/dev/null || \
+            printf 'src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git;main\n' >> feeds.conf.default
           ./scripts/feeds update -a
           # rtl9617c feed 是"submodule 聚合仓"：12 个组件各自是独立 git 仓库。
           # git clone 不遵守 submodule.recurse，feeds update 只 pull 不 init——
@@ -273,9 +279,13 @@ jobs:
           chmod -R go-w feeds/luci feeds/packages 2>/dev/null || true
           find feeds/luci -path '*/root/usr/share/rpcd/ucode/*' -type f -exec chmod 0755 {} + 2>/dev/null || true
           find feeds/luci -path '*/root/usr/share/rpcd/acl.d/*.json' -type f -exec chmod 0644 {} + 2>/dev/null || true
-          # feed 索引自愈断言：Build B 注入的 PE 包必须已注册，否则后面全白编
-          ./scripts/feeds list | grep -qx 'rtl9617c-pe-offload' || {
-            echo "::error::feeds 里没有 rtl9617c-pe-offload（submodule 未展开？）"; exit 1; }
+          # feed 索引断言：install -a 会把 feed 包 symlink 进 package/feeds/<feed>/，
+          # 按 symlink 存在性断言比 `feeds list`（列的是 feed 名非包名）可靠。
+          test -e package/feeds/rtl9617c/rtl9617c-pe-offload || {
+            echo "::error::package/feeds/rtl9617c/rtl9617c-pe-offload 不存在（feed 未注册或 submodule 未展开？）"
+            ls package/feeds/ 2>/dev/null || true
+            ls package/feeds/rtl9617c/ 2>/dev/null || true
+            exit 1; }
           echo "FEEDS_OK"
 
       - name: Run diy-part1.sh (board + wifi driver + upstream patches)
