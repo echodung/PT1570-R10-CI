@@ -1,0 +1,311 @@
+#!/bin/sh
+# Lightweight POSIX-sh port of luci-app-lucky's Lua "lucky-backup" helper,
+# for ucode-only LuCI builds without Lua (e.g. PT1570-R10 OpenWrt SNAPSHOT).
+#
+# Implements (protocol-identical to the Lua original):
+#   core-status       lstat + cached info/base + available_memory_kib (no lock)
+#   core-info         lucky -info, cached by core size/mtime fingerprint
+#   core-base         lucky -baseConfInfo -cd <configdir>, cached by lkcf digest
+#   base-invalidate   drops the base cache
+#   configure         set-port / set-safe-url / set-internet / reset-auth
+#                     online hot path (>=3.4, running) or offline writer, same
+#                     as the Lua update_config(): stop -> lucky-call -> resume
+#   core-fix          restore +x on /usr/bin/lucky
+#   prepare/core-prepare/cleanup   token workspace under /tmp/lucky-luci-backup
+#
+# Graceful degradation (needs the Lua stack: zip codec / nixio / luci.ip):
+#   backup restore clear check clear-check core-check core-install rules-*
+#
+# Safety: runs as root via rpcd "file exec" -> every argument is validated
+# (charset/length), no eval, fixed paths only, token must be 32 hex chars.
+
+ROOT=/tmp/lucky-luci-backup
+BIN=/usr/bin/lucky
+INIT=/etc/init.d/lucky
+CALL=/usr/libexec/lucky-call
+INFO_CACHE=/tmp/lucky_core_info
+BASE_CACHE=/tmp/lucky_base_info
+LOCK=/var/lock/lucky-luci-backup.lock
+DEFAULT_DIR=/etc/config/lucky.daji
+SAFE='A-Za-z0-9%.!~*()_-'
+
+json_escape() {
+	printf '%s' "$1" | tr -d '\000-\010\013\014\016-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n' ' '
+}
+
+fail() {
+	printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$1")"
+	exit 0
+}
+
+emit_ok() {
+	printf '{"ok":true}\n'
+	exit 0
+}
+
+mem_available_kib() {
+	local m
+	m="$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo)"
+	[ -n "$m" ] || m="$(awk '/^MemFree:/{print $2; exit}' /proc/meminfo)"
+	[ -n "$m" ] || m=0
+	printf '%s' "$m"
+}
+
+fkey() {
+	# Fingerprint of a regular file without stat(1): size + mtime seconds.
+	local sz mt
+	sz="$(ls -ln "$1" 2>/dev/null | awk '{print $5; exit}')"
+	mt="$(date -r "$1" +%s 2>/dev/null)"
+	[ -n "$sz" ] && [ -n "$mt" ] || { printf 'nofile'; return; }
+	printf '%s' "$sz:$mt" | md5sum | awk '{print $1}'
+}
+
+base_key() {
+	# Core fingerprint + config dir + lkcf size/mtime + lkcf content digest.
+	local ck bk cm
+	ck="$(fkey "$BIN")"
+	bk="$(fkey "$1/lucky_base.lkcf")"
+	cm="$(md5sum "$1/lucky_base.lkcf" 2>/dev/null | awk '{print $1}')"
+	[ -n "$ck" ] && [ "$ck" != nofile ] && [ -n "$cm" ] || { printf 'none'; return; }
+	printf '%s' "$ck|$1|$bk|$cm" | md5sum | awk '{print $1}'
+}
+
+cache_read() {
+	[ -f "$1" ] || return 1
+	[ "$(head -n1 "$1" 2>/dev/null)" = "#key:$2" ] || return 1
+	tail -n +2 "$1" 2>/dev/null
+}
+
+cache_write() {
+	( umask 077; { printf '#key:%s\n' "$2"; printf '%s\n' "$3"; } > "$1.tmp" ) && mv "$1.tmp" "$1"
+}
+
+config_dir() {
+	local d
+	d="$(uci -q get lucky.@lucky[0].configdir)"
+	[ -n "$d" ] || d="$DEFAULT_DIR"
+	case "$d" in
+		/*) ;;
+		*) fail "Lucky config directory is unsafe" ;;
+	esac
+	case "$d" in
+		//*|*//*|*..*|/|/proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+			fail "Lucky config directory is unsafe" ;;
+	esac
+	case "$d" in
+		*[![:print:]]*) fail "Lucky config directory is unsafe" ;;
+	esac
+	[ "${#d}" -le 512 ] || fail "Lucky config directory is unsafe"
+	printf '%s' "$d"
+}
+
+version_of() {
+	printf '%s' "$1" | jsonfilter -e '@.Version' 2>/dev/null | head -n1
+}
+
+supports_local() {
+	# >= 3.4.0, mirrors luci.lucky_core.supports_local_control
+	printf '%s' "$1" | grep -qE '^v?[0-9]+\.[0-9]+(\.[0-9]+)?$' || return 1
+	printf '%s' "$1" | awk -F. '{gsub(/^v/,"",$1); exit !($1>3 || ($1==3 && $2>=4))}'
+}
+
+core_status_payload() {
+	local status mem ij bj dir
+	dir="$(uci -q get lucky.@lucky[0].configdir)"
+	case "$dir" in /*) ;; *) dir="$DEFAULT_DIR" ;; esac
+	if [ ! -e "$BIN" ]; then
+		status=missing
+	elif [ -L "$BIN" ] || [ ! -f "$BIN" ]; then
+		status=unsafe
+	elif [ ! -x "$BIN" ]; then
+		status=permissions
+	else
+		status=ready
+	fi
+	mem="$(mem_available_kib)"
+	printf '{"ok":true,"status":"%s","path":"%s","available_memory_kib":%s' "$status" "$BIN" "$mem"
+	if [ "$status" = ready ]; then
+		ij="$(cache_read "$INFO_CACHE" "$(fkey "$BIN")")"
+		[ -n "$ij" ] && printf ',"info":%s' "$ij"
+		bj="$(cache_read "$BASE_CACHE" "$(base_key "$DEFAULT_DIR")")"
+		[ -n "$bj" ] && printf ',"base":%s' "$bj"
+	fi
+	printf '}\n'
+}
+
+# NB: config_dir's uci lookup, not DEFAULT_DIR, is authoritative for caches
+# belonging to the real directory; keep both consistent by keying on the
+# resolved dir. core_status_payload uses DEFAULT_DIR only as a cheap hint.
+
+core_info() {
+	local key raw ver mem
+	key="$(fkey "$BIN")"
+	[ "$key" != nofile ] || fail "Lucky core is missing or not executable"
+	[ -x "$BIN" ] || fail "Lucky core is missing or not executable"
+	raw="$(cache_read "$INFO_CACHE" "$key")"
+	if [ -z "$raw" ]; then
+		mem="$(mem_available_kib)"
+		[ "$mem" -ge 131072 ] || fail "Not enough available memory to check core version; stop Lucky and retry"
+		raw="$("$BIN" -info 2>/dev/null)"
+		ver="$(version_of "$raw")"
+		[ -n "$ver" ] || fail "Not a supported Lucky core (-info failed)"
+		[ "${#ver}" -le 100 ] || fail "Not a supported Lucky core (-info failed)"
+		cache_write "$INFO_CACHE" "$key" "$raw"
+	fi
+	printf '{"ok":true,%s' "${raw#\{}"
+}
+
+core_base() {
+	local dir key raw b mem
+	dir="$(config_dir)"
+	[ -s "$dir/lucky_base.lkcf" ] || fail "Base configuration is missing or empty; start Lucky to initialize it, then refresh"
+	key="$(base_key "$dir")"
+	[ "$key" != none ] || fail "Cannot safely read base configuration; check its size and permissions, then refresh"
+	raw="$(cache_read "$BASE_CACHE" "$key")"
+	if [ -z "$raw" ]; then
+		mem="$(mem_available_kib)"
+		[ "$mem" -ge 131072 ] || fail "Not enough available memory to read base configuration; stop Lucky and retry"
+		raw="$("$BIN" -baseConfInfo -cd "$dir" 2>/dev/null)"
+		b="$(printf '%s' "$raw" | jsonfilter -e '@.BaseConfigure' 2>/dev/null | head -n1)"
+		[ -n "$b" ] || fail "Invalid Lucky base configuration response"
+		cache_write "$BASE_CACHE" "$key" "$raw"
+	fi
+	printf '{"ok":true,%s' "${raw#\{}"
+}
+
+do_fix() {
+	[ -f "$BIN" ] && [ ! -L "$BIN" ] || fail "Core is missing; upload a Lucky tar.gz package first"
+	chmod 755 "$BIN" 2>/dev/null
+	[ -x "$BIN" ] || fail "Core is still not executable; check filesystem mount permissions"
+	core_status_payload
+}
+
+valid_token() {
+	case "$1" in
+		*[!a-f0-9]*) return 1 ;;
+	esac
+	[ "${#1}" -eq 32 ]
+}
+
+do_configure() {
+	local payload="$1" decoded op value dir running ver online out rc was_running
+	[ -n "$payload" ] && [ "${#payload}" -le 4096 ] || fail "Invalid configuration payload"
+	printf '%s' "$payload" | grep -q "^[$SAFE][${SAFE}]*\$" || fail "Invalid configuration payload"
+	decoded="$(printf '%b' "$(printf '%s' "$payload" | sed 's/%/\\x/g')")"
+	op="$(printf '%s' "$decoded" | jsonfilter -e '@[0]' 2>/dev/null | head -n1)"
+	value="$(printf '%s' "$decoded" | jsonfilter -e '@[1]' 2>/dev/null | head -n1)"
+	case "$op" in
+		set-port)
+			printf '%s' "$value" | grep -qE '^[0-9]+$' || fail "Port must be an integer from 1 to 65535"
+			[ "$value" -ge 1 ] && [ "$value" -le 65535 ] || fail "Port must be an integer from 1 to 65535"
+			;;
+		set-safe-url)
+			[ ${#value} -le 256 ] || fail "Invalid safe URL"
+			printf '%s' "$value" | grep -q '[[:space:]]' && fail "Invalid safe URL"
+			case "$value" in ''|/*) ;; *) fail "Invalid safe URL" ;; esac
+			;;
+		set-internet)
+			case "$value" in true|false) ;; *) fail "Internet access must be true or false" ;; esac
+			;;
+		reset-auth)
+			;;
+		*)
+			fail "Invalid configuration command"
+			;;
+	esac
+
+	dir="$(config_dir)"
+	[ -x "$BIN" ] || fail "Lucky core is missing or not executable"
+	running="$("$CALL" status 2>/dev/null)"
+
+	if [ "$op" = reset-auth ]; then
+		out="$("$CALL" reset-auth 2>&1)"
+		rc=$?
+		rm -f "$BASE_CACHE"
+		[ $rc -eq 0 ] || fail "${out:-Unable to reset credentials}"
+		printf '%s' "$out" | jsonfilter -e '@.account' >/dev/null 2>&1 || fail "Credential reset returned an unexpected response"
+		printf '{"ok":true,"stdout":"%s"}\n' "$(json_escape "$out")"
+		return
+	fi
+
+	online=0
+	if [ "$running" = true ]; then
+		ver="$(version_of "$(cache_read "$INFO_CACHE" "$(fkey "$BIN")")")"
+		[ -n "$ver" ] || ver="$(version_of "$("$BIN" -info 2>/dev/null)")"
+		supports_local "$ver" && online=1
+	fi
+
+	if [ "$online" = 1 ]; then
+		case "$op" in
+			set-port)     set -- "-rSetHttpAdminPort" "$value" ;;
+			set-safe-url) if [ -z "$value" ]; then set -- "-rCancelSafeURL"; else set -- "-rSetSafeURL" "$value"; fi ;;
+			*)            set -- "-rSetAllowInternetaccess" "$value" ;;
+		esac
+		out="$("$BIN" -cd "$dir" "$@" 2>&1)"
+		rc=$?
+	else
+		was_running=0
+		[ "$running" = true ] && was_running=1
+		if [ "$was_running" = 1 ]; then
+			"$INIT" stop
+			if [ "$("$CALL" status 2>/dev/null)" = true ]; then
+				fail "Lucky was started by another operation; configuration was not changed"
+			fi
+		fi
+		out="$("$CALL" "$op" "$value" 2>&1)"
+		rc=$?
+		if [ "$was_running" = 1 ]; then
+			"$INIT" start
+		fi
+	fi
+	rm -f "$BASE_CACHE"
+	[ $rc -eq 0 ] || fail "${out:-Unable to update Lucky configuration}"
+	printf '{"ok":true,"stdout":"%s"}\n' "$(json_escape "$out")"
+}
+
+main() {
+	[ "$(id -u)" = 0 ] || fail "This helper must run as root"
+	local op="${1:-}"
+	exec 9>"$LOCK" 2>/dev/null
+	case "$op" in
+		core-status)
+			core_status_payload
+			;;
+		core-info|core-base|base-invalidate)
+			flock 9 || true
+			case "$op" in
+				core-info)       core_info ;;
+				core-base)       core_base ;;
+				base-invalidate) rm -f "$BASE_CACHE"; emit_ok ;;
+			esac
+			;;
+		configure)
+			flock 9 || true
+			do_configure "${2:-}"
+			;;
+		prepare|core-prepare)
+			valid_token "${2:-}" || fail "Invalid token"
+			mkdir -p "$ROOT" && chmod 700 "$ROOT" 2>/dev/null
+			mkdir -p "$ROOT/${2:-}" && chmod 700 "$ROOT/${2:-}" 2>/dev/null
+			emit_ok
+			;;
+		cleanup)
+			valid_token "${2:-}" || fail "Invalid token"
+			rm -rf "$ROOT/${2:-}"
+			emit_ok
+			;;
+		core-fix)
+			flock 9 || true
+			do_fix
+			;;
+		backup|restore|clear|check|clear-check|core-check|core-install|rules-localips|rules-allowlist|rules-save)
+			fail "This lightweight build omits the Lua stack needed for archives, core upload and the rules editor; use SSH for those operations."
+			;;
+		*)
+			fail "Invalid backup arguments"
+			;;
+	esac
+}
+
+main "$@"
+exit 0

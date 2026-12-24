@@ -1,0 +1,7 @@
+# CI 仓库跨 Windows/Linux 使用：定制层一律 LF，杜绝 CRLF 混进 OpenWrt rootfs
+configs/** text eol=lf
+files-lucky/** text eol=lf
+.github/workflows/** text eol=lf
+scripts/** text eol=lf
+diy-part1.sh text eol=lf
+diy-part2.sh text eol=lf

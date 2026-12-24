@@ -247,11 +247,26 @@ jobs:
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
         run: |
           ./scripts/feeds update -a
+          # rtl9617c feed 是"submodule 聚合仓"：12 个组件各自是独立 git 仓库。
+          # git clone 不遵守 submodule.recurse，feeds update 只 pull 不 init——
+          # 冷克隆和旧 feeds 缓存（restore-keys 前缀回捞）都可能只剩空目录。
+          # 必须显式展开，否则 PE/WFO 注入会在 defconfig 阶段被静默丢光。
+          for f in rtl9617c rtl9617c_toys; do
+            if [ -f "feeds/$f/.gitmodules" ]; then
+              echo "::group::submodule init: $f"
+              git -C "feeds/$f" submodule update --init --depth 1
+              echo "::endgroup::"
+            fi
+          done
           ./scripts/feeds install -a
           # Windows/9p 同步过的 feed 权限必须收敛，rpcd 拒绝 world-writable handler
           chmod -R go-w feeds/luci feeds/packages 2>/dev/null || true
           find feeds/luci -path '*/root/usr/share/rpcd/ucode/*' -type f -exec chmod 0755 {} + 2>/dev/null || true
           find feeds/luci -path '*/root/usr/share/rpcd/acl.d/*.json' -type f -exec chmod 0644 {} + 2>/dev/null || true
+          # feed 索引自愈断言：Build B 注入的 PE 包必须已注册，否则后面全白编
+          ./scripts/feeds list | grep -qx 'rtl9617c-pe-offload' || {
+            echo "::error::feeds 里没有 rtl9617c-pe-offload（submodule 未展开？）"; exit 1; }
+          echo "FEEDS_OK"
 
       - name: Run diy-part1.sh (board + wifi driver + upstream patches)
         working-directory: ${{ env.BUILD_ROOT }}/openwrt

@@ -227,9 +227,20 @@ echo "---- [5/7] 两次 defconfig（最慢的一步） ----"
 # uboot-envtools 的 host fw_printenv 在此 target 会挂，必须保持关闭
 sed -i 's|^CONFIG_PACKAGE_uboot-envtools=y|# CONFIG_PACKAGE_uboot-envtools is not set|' .config
 
+# 2026-12-24 构建 B（A/B 实测）：R10 机型额外注入 PE 协处理器卸载 + WFO。
+# 包来自 crysister rtl9617c-packages feed（本树 feeds.conf.default 已内置）；
+# 若 feed 断供，两次 defconfig 后符号会被清掉，下面硬断言直接失败。
+PE_SYMS=""
+if [ "$PROFILE" = "youhua_pt1570_r10" ]; then
+  PE_SYMS="rtl9617c-pe-offload kmod-rtl9617c-wfo luci-app-rtl9617c-pe \
+luci-i18n-rtl9617c-pe-zh-cn luci-app-rtl9617c-qos-v2 \
+luci-i18n-rtl9617c-qos-v2-zh-cn"
+fi
+
 make defconfig
 for sym in tyfza1-pon-control luci-ssl uhttpd fitblk tailscale \
-           luci-app-tailscale-community luci-i18n-tailscale-community-zh-cn; do
+           luci-app-tailscale-community luci-i18n-tailscale-community-zh-cn \
+           $PE_SYMS; do
   if ! grep -q "^CONFIG_PACKAGE_${sym}=y$" .config; then
     sed -i "/^# CONFIG_PACKAGE_${sym} is not set$/d; /^CONFIG_PACKAGE_${sym}=/d" .config
     echo "CONFIG_PACKAGE_${sym}=y" >> .config
@@ -276,7 +287,7 @@ fi
 for sym in tyfza1-pon-control luci-ssl uhttpd fitblk tailscale \
            luci-app-tailscale-community luci-i18n-tailscale-community-zh-cn \
            kmod-fs-ext4 kmod-fs-vfat kmod-nls-utf8 kmod-usb-storage \
-           kmod-usb-storage-uas wpad-mbedtls; do
+           kmod-usb-storage-uas wpad-mbedtls $PE_SYMS; do
   grep -q "^CONFIG_PACKAGE_${sym}=y$" .config \
     || fail "$sym 在两次 defconfig 后被丢弃"
   echo "  OK   $sym"
