@@ -3,17 +3,25 @@ name: Build PT1570-R10 crysister PE-only (A2 — PE 单开关 WFO)
 # ================================================================
 # 构建 A2（X1）：crysister/rtl9617c-immortalwrt master（taurus target）
 #   PE 单开、WFO 关闭 —— 与构建 A（Build-PT1570-R10-crysister.yml，PE+WFO 全开）
-#   组成单变量实测对比，唯一变量 = kmod-rtl9617c-wfo 有无。
+#   组成对比（设计意图单变量 = kmod-rtl9617c-wfo 有无；实际 delta 见下方
+#   ⚠️ 注记：wfo 依赖闭包整体退出，且 A-4 的 wfo 本就无可挂载的芯片驱动）。
 #   - 其余（机型/lucky/tailscale/openbox 策略）与构建 A 逐项一致
 #   - WFO 关法：profile（target/linux/taurus/image/Makefile 的
 #     RTL9617C_WIFI_PACKAGES）经 DEVICE_PACKAGES select 强制注入，纯 config
 #     的 "# ... is not set" 关不掉；必须在本 workflow 内对上游文件 sed 摘词。
 #     摘词锚点唯一：'kmod-rtw89-8192xbe kmod-rtl9617c-wfo'（行尾）→ 去尾词。
-#   - 依赖链 2026-12-25 实查：wfo→rtw89/firmware 单向依赖；全家族
-#     （pe-offload/qos-v2/luci-pe/luci-pon）零 wfo 反向依赖。摘掉 kmod 后
-#     rtl9617c-wfo-firmware 失去唯一被依赖者自动落选。
-#     wpad-mbedtls + rtw89×2 保留 = 单变量原则（对比 WFO 硬件卸载 vs rtw89 软转发，
-#     不是关掉整个无线）。
+#   - 依赖链 2026-12-25 实查（crysister/rtl9617c-wfo@main Makefile）：
+#     kmod-rtl9617c-wfo DEPENDS=@(TARGET_taurus||TARGET_rtl9617c) +kmod-rtw89
+#     +rtl9617c-wfo-firmware，纯目标条件+普通包依赖；摘掉 kmod 后 firmware
+#     失去唯一被依赖者自动落选，rtw89 基座/mac80211 闭包随之退出。
+#   ⚠️ 实证注记（run 51693196487 失败取证 + A-4 manifest）：wpad-mbedtls /
+#     kmod-rtw89-8852ce / kmod-rtw89-8192xbe 在本树定义齐全（hostapd Makefile、
+#     mac80211 realtek.mk、rtw89-ap-firmware 固件包），但本目标 defconfig 对
+#     三者静默不选（A-4 同样未装，manifest 无之；零 unmet 警告）。wfo（普通
+#     依赖）能被 DEVICE_PACKAGES select 注入选中，三包（wpad 走 VARIANT 机制、
+#     芯片 kmod 走 @PCI_SUPPORT 链）不能——机制未终定，实用结论：断言只看
+#     实际会装的符号。profile 中三者保留原样不摘（不构成构建间变量）。
+#     ⇒ A-4 的 wfo 实为空挂：无 8852CE 驱动可 attach。
 #   - lucky 二进制/配置走 files/ overlay 而非 feed 包：GitHub 上 gdy666/lucky
 #     停在 v3.5.0，3.8.1 只在官方站发布；overlay 可精确钉版。
 #   ⚠️ 跨树刷机提示：crysister 的 SUPPORTED_DEVICES=youhua,pt1570-r10-4ge，
@@ -143,7 +151,8 @@ jobs:
           grep -q 'kmod-rtl9617c-wfo' "$MK" || {
             echo "::error::profile 里找不到 kmod-rtl9617c-wfo（上游改版？）"; exit 1; }
           # 只摘 kmod-rtl9617c-wfo 一个词（紧随 kmod-rtw89-8192xbe 之后，行尾）；
-          # wpad/rtw89 保留 = 单变量对比（WFO 硬件卸载 vs rtw89 软转发）
+          # wpad/rtw89 保持上游原样（注：它们实际未被本目标 defconfig 选中，
+          # A-4 同——不构成构建间变量，见 Load config 断言注记）
           sed -i 's/kmod-rtw89-8192xbe kmod-rtl9617c-wfo/kmod-rtw89-8192xbe/' "$MK"
           grep -q 'kmod-rtl9617c-wfo' "$MK" && {
             echo "::error::kmod-rtl9617c-wfo 未摘干净"; exit 1; }
@@ -261,8 +270,12 @@ jobs:
           rm -f .config
           cat "$GITHUB_WORKSPACE/configs/crysister-pt1570-r10-peonly.config" > .config
           make defconfig
-          # 断言 1：PE/无线/LuCI 关键符号必须全部落进 .config（wfo 除外，见断言 2）；
-          # wpad+rtw89×2 必须在 = 单变量保证（对比的是卸载方式，不是关无线）
+          # 断言 1：PE/LuCI/系统关键符号必须全部落进 .config（wfo 除外，见断言 2）。
+          # ⚠️ 不断言 wpad-mbedtls / kmod-rtw89-8852ce / kmod-rtw89-8192xbe：
+          #   三包在 crysister 树定义齐全（hostapd Makefile / realtek.mk /
+          #   rtw89-ap-firmware），但本目标 defconfig 静默不选——A-4（run
+          #   51604800042）manifest 实证同样未装，A2（run 51693196487）失败
+          #   即断言与现实不符。profile 中保留原样不摘（不构成变量）。
           missing=0
           for sym in \
             CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_youhua_pt1570_r10_4ge \
@@ -272,9 +285,6 @@ jobs:
             CONFIG_PACKAGE_luci-app-rtl9617c-pon \
             CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2 \
             CONFIG_PACKAGE_luci-app-rtl9617c-status-temp \
-            CONFIG_PACKAGE_wpad-mbedtls \
-            CONFIG_PACKAGE_kmod-rtw89-8852ce \
-            CONFIG_PACKAGE_kmod-rtw89-8192xbe \
             CONFIG_PACKAGE_tailscale \
             CONFIG_PACKAGE_luci-app-tailscale-community \
             CONFIG_PACKAGE_luci-theme-argon \
@@ -293,7 +303,7 @@ jobs:
           grep -qx 'CONFIG_PACKAGE_dnsmasq=y' .config || { echo "::error::dnsmasq 不在"; missing=1; }
           grep -q '^CONFIG_PACKAGE_dnsmasq-full=y' .config && { echo "::error::dnsmasq-full 混入"; missing=1; }
           [ "$missing" = 0 ] || exit 1
-          echo "CONFIG_ASSERT_OK (PE-only: wfo absent, wifi soft stack present)"
+          echo "CONFIG_ASSERT_OK (PE-only: wfo absent; wifi driver trio not selectable on this tree — same as A)"
 
       - name: Bake lucky 3.8.1 + glue into files/
         run: |
@@ -483,11 +493,13 @@ jobs:
             echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes |"
             echo "| PE 卸载 | rtl9617c-pe-offload + kmod-rtl9617c-pe（与构建 A 相同） |"
             echo "| WFO | 已摘除（image/Makefile sed 摘词，本构建唯一变量） |"
-            echo "| 无线软栈 | wpad-mbedtls + rtw89×2（保留，软转发路径） |"
+            echo "| 无线 | 无驱动栈（wpad/rtw89 芯片 kmod 本树 defconfig 静默不选，A 同样未装） |"
             echo "| lucky | 3.8.1（overlay，双 sha256 钉版） |"
             echo "| openbox | ${{ inputs.bake_openbox == true && '已烘入（实验）' || '未烘入，刷后安装' }} |"
             echo ""
-            echo "> 单变量对比：与构建 A 唯一差异 = kmod-rtl9617c-wfo 有无。"
+            echo "> 对比注记：与构建 A 的实际差异 = wfo 全家（kmod+wfo-firmware）"
+            echo "> 及其依赖闭包（rtw89 基座/mac80211 等）退出；A-4 的 wfo 亦无"
+            echo "> 可挂载对象（无 8852CE 驱动，详见 workflow 头部注记）。"
             echo ""
             echo "> ⚠️ 跨树刷机：crysister SUPPORTED_DEVICES=youhua,pt1570-r10-4ge，"
             echo "> #2 board_name=youhua,pt1570-r10，直接 sysupgrade 会被拒；"
