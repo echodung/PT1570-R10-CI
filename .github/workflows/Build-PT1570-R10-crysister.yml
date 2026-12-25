@@ -1,19 +1,17 @@
-name: Build PT1570-R10 crysister (A/B 对比构建 A)
+name: Build PT1570-R10 crysister (构建 A3 精简)
 
 # ================================================================
-# 构建 A：crysister/rtl9617c-immortalwrt master（taurus target）
-#   与 Build-PT1570-R10.yml（构建 B：lyq1996 基线 20b4cf4 注入 PE/WFO）
-#   的产物做 A/B 实测对比。
-#   - 单机型 youhua_pt1570_r10_4ge（crysister 树的 R10 profile）
+# 构建 A3：crysister/rtl9617c-immortalwrt master（taurus target）
+#   - 单机型 youhua_pt1570_r10_4ge（crysister 树的 R10 profile，含 PE+WFO+WiFi）
 #   - 烘入 lucky 3.8.1（官方站下载，tarball+binary 双 sha256 钉版）+ tailscale
-#   - openbox 默认不烘入：tarball 内容 55.6MB，#2 fit 卷推算仅 ~55-60M；
-#     刷后安装（与 #2 现状同形态）。bake_openbox=true 仅供实验，
-#     构建后必须核对 itb 尺寸再考虑刷入。
+#   - A3 裁剪：删除 frpc / zerotier / filebrowser / multiwan / wireguard / socat /
+#     shellsync（ppp Makefile 补丁去掉 +shellsync）；保留 UPnP/IPTV/QoS v2/
+#     ovpn-backports/USB-Net/mtr-nojson，与旧固件（crysister 完整预编译）对齐
+#   - openbox 默认不烘入：tarball 内容 55.6MB 超 fit 卷；刷后安装
+#   - 尺寸硬门槛：itb < 24,506,368 B（ubi0_1 fit 卷实测 = 193 LEB）
 #   - lucky 二进制/配置走 files/ overlay 而非 feed 包：GitHub 上 gdy666/lucky
 #     停在 v3.5.0，3.8.1 只在官方站发布；overlay 可精确钉版。
-#   ⚠️ 跨树刷机提示：crysister 的 SUPPORTED_DEVICES=youhua,pt1570-r10-4ge，
-#     #2（lyq1996 树）board_name=youhua,pt1570-r10，直接 sysupgrade 会被
-#     metadata 拒绝；要么 -F 强刷，要么重走 UBI 重建五步。刷入前须真机核对。
+#   ⚠️ 跨树刷机提示：刷入前须核对真机 mtd/UBI 与 board_name。
 # ================================================================
 
 on:
@@ -228,10 +226,21 @@ jobs:
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
         run: |
           set -e
+          # ---- A3 删除 shellsync：ppp Makefile 的硬 DEPENDS（+shellsync）----
+          # 先补丁再 defconfig，否则 apk 会把 shellsync 拖进来；ppp.sh 仅在
+          # syncdial 启用时调用 shellsync（syncdial 本固件不装）→ 运行期安全。
+          PPP_MK=package/network/services/ppp/Makefile
+          test -f "$PPP_MK" || { echo "::error::ppp Makefile 不存在: $PPP_MK"; exit 1; }
+          sed -i 's/ +shellsync//g' "$PPP_MK"
+          if grep -nE '\+shellsync' "$PPP_MK"; then
+            echo "::error::ppp Makefile 仍含 +shellsync 依赖"
+            exit 1
+          fi
+          echo "PPP_SHELLSYNC_PATCHED"
           rm -f .config
           cat "$GITHUB_WORKSPACE/configs/crysister-pt1570-r10.config" > .config
           make defconfig
-          # 断言：硬件/LuCI 关键符号必须全部落进 .config；丢一个=feed 断供，
+          # 断言：硬件/LuCI/保留组关键符号必须全部落进 .config；丢一个=feed 断供，
           # 宁可炸在这里也不出"硬件功能不满血"的残废固件。
           missing=0
           for sym in \
@@ -243,6 +252,23 @@ jobs:
             CONFIG_PACKAGE_luci-app-rtl9617c-pon \
             CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2 \
             CONFIG_PACKAGE_luci-app-rtl9617c-status-temp \
+            CONFIG_PACKAGE_luci-app-upnp \
+            CONFIG_PACKAGE_luci-i18n-upnp-zh-cn \
+            CONFIG_PACKAGE_miniupnpd-nftables \
+            CONFIG_PACKAGE_omcproxy \
+            CONFIG_PACKAGE_msd_lite \
+            CONFIG_PACKAGE_udpxy \
+            CONFIG_PACKAGE_rtl9617c-iptv-msd \
+            CONFIG_PACKAGE_rtl9617c-iptv-m2u-joiner \
+            CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2 \
+            CONFIG_PACKAGE_luci-i18n-rtl9617c-iptv-v2-zh-cn \
+            CONFIG_PACKAGE_kmod-ovpn-backports \
+            CONFIG_PACKAGE_kmod-usb-net \
+            CONFIG_PACKAGE_kmod-usb-net-rndis \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ncm \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-eem \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ether \
+            CONFIG_PACKAGE_mtr-nojson \
             CONFIG_PACKAGE_tailscale \
             CONFIG_PACKAGE_luci-app-tailscale-community \
             CONFIG_PACKAGE_luci-theme-argon \
@@ -250,6 +276,27 @@ jobs:
             CONFIG_PACKAGE_kmod-tun; do
             if ! grep -qx "${sym}=y" .config; then
               echo "::error::defconfig 丢失 ${sym}（包不存在或依赖断了？）"
+              missing=1
+            fi
+          done
+          # 删除清单必须不在 .config（shellsync 若被其它包反向拉起也会在这炸）
+          for sym in \
+            CONFIG_PACKAGE_frpc \
+            CONFIG_PACKAGE_luci-app-frpc \
+            CONFIG_PACKAGE_luci-i18n-frpc-zh-cn \
+            CONFIG_PACKAGE_zerotier \
+            CONFIG_PACKAGE_luci-app-zerotier \
+            CONFIG_PACKAGE_luci-i18n-zerotier-zh-cn \
+            CONFIG_PACKAGE_luci-app-filebrowser \
+            CONFIG_PACKAGE_luci-i18n-filebrowser-zh-cn \
+            CONFIG_PACKAGE_rtl9617c-mwan-tcn \
+            CONFIG_PACKAGE_luci-app-rtl9617c-multiwan \
+            CONFIG_PACKAGE_luci-i18n-rtl9617c-multiwan-zh-cn \
+            CONFIG_PACKAGE_kmod-wireguard \
+            CONFIG_PACKAGE_socat \
+            CONFIG_PACKAGE_shellsync; do
+            if grep -qx "${sym}=y" .config; then
+              echo "::error::defconfig 不应选中 ${sym}（A3 删除清单）"
               missing=1
             fi
           done
@@ -410,9 +457,13 @@ jobs:
           SIZE=$(stat -c%s "$ITB")
           echo "ITB_SIZE=$SIZE" >> "$GITHUB_ENV"
           echo "sysupgrade.itb = $SIZE bytes ($((SIZE/1024/1024)) MB)"
-          # #2 的 UBI fit 卷实测尺寸未知（设备不可达），推算 ~55-60M。
-          # 超 52M 先行告警：真刷之前必须在 #2 上读 UBI 实际尺寸。
-          [ "$SIZE" -lt 52000000 ] || echo "::warning::itb ${SIZE}B 已超 52M 预警线（fit 卷推算 ~55-60M），刷入前必须核卷"
+          # UBI fit 卷实测上限（2026-12-25 #2 ubinfo：ubi0_1 fit = 193 LEB × 126976
+          # = 24,506,368 B）。超限 U-Boot FIT 刷写必败 → 硬失败，不再只告警。
+          FIT_LIMIT=24506368
+          [ "$SIZE" -lt "$FIT_LIMIT" ] || {
+            echo "::error::itb ${SIZE}B 超过 fit 卷上限 ${FIT_LIMIT}B（ubi0_1, 193 LEB）—— 不可刷！"
+            exit 1; }
+          echo "FIT_SIZE_OK ($SIZE < $FIT_LIMIT)"
           ls -la
           echo "ARTDIR=$PWD" >> "$GITHUB_ENV"
 
@@ -437,17 +488,16 @@ jobs:
         if: steps.compile.outputs.status == 'success'
         run: |
           {
-            echo "## 构建 A（crysister）产物"
+            echo "## 构建 A3（crysister 精简）产物"
             echo ""
             echo "| 项目 | 值 |"
             echo "|---|---|"
             echo "| 源码 | crysister/rtl9617c-immortalwrt @ \`${SOURCE_HASH}\` (master) |"
             echo "| 机型 | \`${DEVICE}\` |"
-            echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes |"
+            echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes（上限 24,506,368） |"
+            echo "| 裁剪 | 删 frpc/zerotier/filebrowser/multiwan/wireguard/socat/shellsync；留 UPnP/IPTV/QoSv2/ovpn/usb-net/mtr |"
             echo "| lucky | 3.8.1（overlay，双 sha256 钉版） |"
             echo "| openbox | ${{ inputs.bake_openbox == true && '已烘入（实验）' || '未烘入，刷后安装' }} |"
             echo ""
-            echo "> ⚠️ 跨树刷机：crysister SUPPORTED_DEVICES=youhua,pt1570-r10-4ge，"
-            echo "> #2 board_name=youhua,pt1570-r10，直接 sysupgrade 会被拒；"
-            echo "> 需 -F 或重走 UBI 重建五步，刷入前先在 #2 读 fit 卷实际尺寸。"
+            echo "> ⚠️ 刷入增量前先在 #2 上 `ubinfo -a` 与 `cat /proc/mtd` 复核 fit 卷尺寸。"
           } >> "$GITHUB_STEP_SUMMARY"
