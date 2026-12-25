@@ -7,14 +7,20 @@ name: Build PT1570-R10 crysister (构建 A3 精简)
 #     随产物 extras/ 发布、刷后安装（run 51743175305 实锤：lucky 二进制
 #     15,258,249 B 经 gzip -9/xz -9 均≈原大不可压缩，烘入后 itb 26.2MB > fit 卷
 #     24,506,368 B 被硬门槛拦下）；input bake_lucky=true 可强制烘入（仅调试）
-#   - tailscale 走 feed 包（kmod-tun 同装）
+#   - tailscale 不入镜像（2026-12-25 尺寸定案）：tailscaled 28.15MB 未压缩 /
+#     xz -9e 后 7.45MB，是镜像最大头；A3 itb 26,214,682 B 超 fit 卷 24,506,368 B
+#     即由此导致。主编译后单独编 tailscale 三包 apk 放 extras/tailscale/，
+#     刷后 apk add --allow-untrusted 安装；kmod-tun 仍烘入（openbox TUN 需要）。
+#     （文件头注释旧版"lucky 走 files/ overlay"有误：crysister 构建不拷贝
+#     仓库根的 files/（那是 lyq1996 时代遗留）；bake_lucky/bake_openbox 若开启，
+#     现在会写入 $BUILD_ROOT/openwrt/files 真正生效。）
 #   - A3 裁剪：删除 frpc / zerotier / filebrowser / multiwan / wireguard / socat /
 #     shellsync（ppp Makefile 补丁去掉 +shellsync）；保留 UPnP/IPTV/QoS v2/
 #     ovpn-backports/USB-Net/mtr-nojson，与旧固件（crysister 完整预编译）对齐
 #   - openbox 默认不烘入：tarball 内容 55.6MB 超 fit 卷；刷后安装
 #   - 尺寸硬门槛：itb < 24,506,368 B（ubi0_1 fit 卷实测 = 193 LEB）
-#   - lucky 二进制/配置走 files/ overlay 而非 feed 包：GitHub 上 gdy666/lucky
-#     停在 v3.5.0，3.8.1 只在官方站发布；overlay 可精确钉版。
+#   - lucky 3.8.1 从官方站下载（GitHub gdy666/lucky 停在 v3.5.0，3.8.1 只在官方站
+#     发布）；默认落 extras/，bake_lucky=true 时写入构建树 files/ overlay 烘入。
 #   ⚠️ 跨树刷机提示：刷入前须核对真机 mtd/UBI 与 board_name。
 # ================================================================
 
@@ -278,8 +284,6 @@ jobs:
             CONFIG_PACKAGE_kmod-usb-net-cdc-eem \
             CONFIG_PACKAGE_kmod-usb-net-cdc-ether \
             CONFIG_PACKAGE_mtr-nojson \
-            CONFIG_PACKAGE_tailscale \
-            CONFIG_PACKAGE_luci-app-tailscale-community \
             CONFIG_PACKAGE_luci-theme-argon \
             CONFIG_PACKAGE_firewall4 \
             CONFIG_PACKAGE_kmod-tun; do
@@ -303,7 +307,10 @@ jobs:
             CONFIG_PACKAGE_luci-i18n-rtl9617c-multiwan-zh-cn \
             CONFIG_PACKAGE_kmod-wireguard \
             CONFIG_PACKAGE_socat \
-            CONFIG_PACKAGE_shellsync; do
+            CONFIG_PACKAGE_shellsync \
+            CONFIG_PACKAGE_tailscale \
+            CONFIG_PACKAGE_luci-app-tailscale-community \
+            CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn; do
             if grep -qx "${sym}=y" .config; then
               echo "::error::defconfig 不应选中 ${sym}（A3 删除清单）"
               missing=1
@@ -337,11 +344,12 @@ jobs:
           n=$(find "$EXTRAS/etc/init.d" -type f 2>/dev/null | wc -l)
           [ "$n" -ge 1 ] || { echo "::error::files-lucky/etc/init.d 没有脚本"; exit 1; }
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "${{ inputs.bake_lucky || false }}" = "true" ]; then
-            mkdir -p "$GITHUB_WORKSPACE/files"
-            cp -a "$GITHUB_WORKSPACE/files-lucky/." "$GITHUB_WORKSPACE/files/"
-            mkdir -p "$GITHUB_WORKSPACE/files/usr/bin"
-            cp "$BIN" "$GITHUB_WORKSPACE/files/usr/bin/lucky"
-            cd "$GITHUB_WORKSPACE/files"
+            BAKED="$BUILD_ROOT/openwrt/files"
+            mkdir -p "$BAKED"
+            cp -a "$GITHUB_WORKSPACE/files-lucky/." "$BAKED/"
+            mkdir -p "$BAKED/usr/bin"
+            cp "$BIN" "$BAKED/usr/bin/lucky"
+            cd "$BAKED"
             find etc/init.d usr/libexec -type f -exec chmod 0755 {} + 2>/dev/null || true
             sha256sum usr/bin/lucky
             echo "LUCKY_BAKED_OK (bake_lucky=true: 15.26MB 不可压缩，itb 必超 fit 卷！)"
@@ -364,28 +372,29 @@ jobs:
             echo "包内有顶层目录: $d，下钻"
             mkdir -p ../pkg && cp -a "$d"/. ../pkg/ && cd ../pkg
           fi
-          INSTALL="$GITHUB_WORKSPACE/files/opt/open-box"
+          INSTALL="$BUILD_ROOT/openwrt/files/opt/open-box"
           mkdir -p "$INSTALL"
           cp -a . "$INSTALL/"
           rm -rf "$INSTALL/debian"
           # init.d + LuCI 文件落到系统路径（与 install.sh 1214-1230 行同构）
-          cp -a openwrt/initd/openbox openwrt/initd/openbox-panel "$GITHUB_WORKSPACE/files/etc/init.d/"
-          chmod 0755 "$GITHUB_WORKSPACE/files/etc/init.d/openbox" "$GITHUB_WORKSPACE/files/etc/init.d/openbox-panel"
-          mkdir -p "$GITHUB_WORKSPACE/files/www/luci-static/resources/view/openbox"
+          mkdir -p "$BUILD_ROOT/openwrt/files/etc/init.d"
+          cp -a openwrt/initd/openbox openwrt/initd/openbox-panel "$BUILD_ROOT/openwrt/files/etc/init.d/"
+          chmod 0755 "$BUILD_ROOT/openwrt/files/etc/init.d/openbox" "$BUILD_ROOT/openwrt/files/etc/init.d/openbox-panel"
+          mkdir -p "$BUILD_ROOT/openwrt/files/www/luci-static/resources/view/openbox"
           cp -a openwrt/luci/htdocs/luci-static/resources/view/openbox/. \
-                "$GITHUB_WORKSPACE/files/www/luci-static/resources/view/openbox/"
-          mkdir -p "$GITHUB_WORKSPACE/files/usr/share/luci/menu.d" "$GITHUB_WORKSPACE/files/usr/share/rpcd/acl.d"
+                "$BUILD_ROOT/openwrt/files/www/luci-static/resources/view/openbox/"
+          mkdir -p "$BUILD_ROOT/openwrt/files/usr/share/luci/menu.d" "$BUILD_ROOT/openwrt/files/usr/share/rpcd/acl.d"
           cp -a openwrt/luci/root/usr/share/luci/menu.d/luci-app-openbox.json \
-                "$GITHUB_WORKSPACE/files/usr/share/luci/menu.d/"
+                "$BUILD_ROOT/openwrt/files/usr/share/luci/menu.d/"
           cp -a openwrt/luci/root/usr/share/rpcd/acl.d/luci-app-openbox.json \
-                "$GITHUB_WORKSPACE/files/usr/share/rpcd/acl.d/"
+                "$BUILD_ROOT/openwrt/files/usr/share/rpcd/acl.d/"
           # 面板端口 3036 + direct 渠道（install.sh 同款）
           mkdir -p "$INSTALL/data"
           echo 3036 > "$INSTALL/data/panel-port"
           echo direct > "$INSTALL/data/channel"
           chmod 0755 "$INSTALL/bin/"* 2>/dev/null || true
-          mkdir -p "$GITHUB_WORKSPACE/files/usr/bin"
-          ln -sf /opt/open-box/openwrt/bin/open-box "$GITHUB_WORKSPACE/files/usr/bin/open-box"
+          mkdir -p "$BUILD_ROOT/openwrt/files/usr/bin"
+          ln -sf /opt/open-box/openwrt/bin/open-box "$BUILD_ROOT/openwrt/files/usr/bin/open-box"
           echo "OPENBOX_BAKED_OK (注意 itb 尺寸！)"
 
       - name: Save feeds cache
@@ -428,6 +437,64 @@ jobs:
           fi
           echo "status=success" >> "$GITHUB_OUTPUT"
           df -hT /
+
+      - name: Build tailscale apks as extras (不入镜像)
+        if: steps.compile.outputs.status == 'success'
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -eu
+          set -o pipefail
+          LOG="$GITHUB_WORKSPACE/tailscale-extras.log"
+          : > "$LOG"
+          # 2026-12-25：tailscaled 28.15MB（xz -9e 7.45MB）撑爆 fit 卷，镜像不烘入。
+          # 包未选入 .config 时 OpenWrt 会禁用其编译目标（include/package.mk 的
+          # CONFIG_PACKAGE guard）→ 临时把三符号写回 .config 再 defconfig，只编 apk。
+          cat >> .config <<'EOF'
+
+          CONFIG_PACKAGE_tailscale=y
+          CONFIG_PACKAGE_luci-app-tailscale-community=y
+          CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn=y
+          EOF
+          make defconfig
+          for sym in CONFIG_PACKAGE_tailscale CONFIG_PACKAGE_luci-app-tailscale-community CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn; do
+            grep -qx "${sym}=y" .config || { echo "::error::tailscale extras 符号丢失: ${sym}"; exit 1; }
+          done
+          JOBS=$(( $(nproc) + 2 ))
+          if ! make -j"$JOBS" package/feeds/packages/tailscale/compile 2>&1 | tee -a "$LOG"; then
+            echo "::group::tailscale extras build failed - last 80 lines"
+            tail -n 80 "$LOG"
+            echo "::endgroup::"
+            exit 1
+          fi
+          if ! make -j"$JOBS" package/feeds/luci/luci-app-tailscale-community/compile 2>&1 | tee -a "$LOG"; then
+            echo "::group::luci tailscale extras build failed - last 80 lines"
+            tail -n 80 "$LOG"
+            echo "::endgroup::"
+            exit 1
+          fi
+          OUT="$BUILD_ROOT/lucky-extras/tailscale"
+          mkdir -p "$OUT"
+          for pat in \
+            'bin/packages/*/packages/tailscale-*.apk' \
+            'bin/packages/*/luci/luci-app-tailscale-community-*.apk' \
+            'bin/packages/*/luci/luci-i18n-tailscale-community-zh-cn-*.apk'; do
+            f=$(ls -1 $pat 2>/dev/null | head -1 || true)
+            [ -n "$f" ] && [ -s "$f" ] || { echo "::error::找不到 extras apk: ${pat}"; exit 1; }
+            cp -a "$f" "$OUT/"
+          done
+          cat > "$OUT/install.sh" <<'INS'
+          #!/bin/sh
+          # 在路由器上安装 tailscale（CI 产物 extras/tailscale/，刷机后执行）
+          # 注意：kmod-tun 已烘入固件，无需另装。
+          set -e
+          D="$(cd "$(dirname "$0")" && pwd)"
+          apk add --allow-untrusted "$D"/tailscale-*.apk "$D"/luci-app-tailscale-community-*.apk "$D"/luci-i18n-tailscale-community-zh-cn-*.apk
+          /etc/init.d/tailscale enable
+          echo "tailscale 已安装；执行 tailscale up 登录（注意 tailnet 路由/DNS 策略）"
+          INS
+          chmod 0755 "$OUT/install.sh"
+          ls -la "$OUT"
+          echo "TAILSCALE_EXTRAS_OK"
 
       - name: Save dl cache
         if: success()
@@ -483,6 +550,22 @@ jobs:
             echo "::error::itb ${SIZE}B 超过 fit 卷上限 ${FIT_LIMIT}B（ubi0_1, 193 LEB）—— 不可刷！"
             exit 1; }
           echo "FIT_SIZE_OK ($SIZE < $FIT_LIMIT)"
+          # 2026-12-25 断言：tailscale 三包只在 extras，不混入镜像；kmod-tun 在镜像
+          MAN=$(find . -maxdepth 1 -name '*.manifest' | head -1)
+          [ -n "$MAN" ] || { echo "::error::没找到 manifest"; exit 1; }
+          for p in tailscale luci-app-tailscale-community luci-i18n-tailscale-community-zh-cn; do
+            if grep -q "^${p} - " "$MAN"; then
+              echo "::error::manifest 混入 ${p}（应只在 extras/tailscale/）"
+              exit 1
+            fi
+          done
+          grep -q '^kmod-tun - ' "$MAN" || { echo "::error::manifest 缺 kmod-tun（openbox TUN 需要）"; exit 1; }
+          TDIR="$BUILD_ROOT/lucky-extras/tailscale"
+          for p in tailscale- luci-app-tailscale-community- luci-i18n-tailscale-community-zh-cn-; do
+            find "$TDIR" -maxdepth 1 -name "${p}*.apk" -size +0c | grep -q . || {
+              echo "::error::extras/tailscale 缺 ${p}*.apk"; exit 1; }
+          done
+          echo "EXTRAS_ASSERT_OK"
           if [ -d "$BUILD_ROOT/lucky-extras" ]; then
             rm -rf "$PWD/extras"
             cp -a "$BUILD_ROOT/lucky-extras" "$PWD/extras"
@@ -519,6 +602,7 @@ jobs:
             echo "| 机型 | \`${DEVICE}\` |"
             echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes（上限 24,506,368） |"
             echo "| 裁剪 | 删 frpc/zerotier/filebrowser/multiwan/wireguard/socat/shellsync；留 UPnP/IPTV/QoSv2/ovpn/usb-net/mtr |"
+            echo "| tailscale | 未烘入镜像（tailscaled 28.15MB 撑爆 fit 卷）；apk 随 \`extras/tailscale/\` 发布，刷后 \`sh extras/tailscale/install.sh\` 安装；kmod-tun 已烘入 |"
             echo "| lucky | ${{ inputs.bake_lucky == true && '3.8.1 已烘入镜像（15.26MB 不可压缩，itb 易超 fit 卷）' || '3.8.1 未烘入镜像，随产物 extras/ 发布，刷后安装（双 sha256 钉版）' }} |"
             echo "| openbox | ${{ inputs.bake_openbox == true && '已烘入（实验）' || '未烘入，刷后安装' }} |"
             echo ""
