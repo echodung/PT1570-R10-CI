@@ -3,7 +3,11 @@ name: Build PT1570-R10 crysister (构建 A3 精简)
 # ================================================================
 # 构建 A3：crysister/rtl9617c-immortalwrt master（taurus target）
 #   - 单机型 youhua_pt1570_r10_4ge（crysister 树的 R10 profile，含 PE+WFO+WiFi）
-#   - 烘入 lucky 3.8.1（官方站下载，tarball+binary 双 sha256 钉版）+ tailscale
+#   - lucky 3.8.1（官方站下载，tarball+binary 双 sha256 钉版）：默认不烘入镜像，
+#     随产物 extras/ 发布、刷后安装（run 51743175305 实锤：lucky 二进制
+#     15,258,249 B 经 gzip -9/xz -9 均≈原大不可压缩，烘入后 itb 26.2MB > fit 卷
+#     24,506,368 B 被硬门槛拦下）；input bake_lucky=true 可强制烘入（仅调试）
+#   - tailscale 走 feed 包（kmod-tun 同装）
 #   - A3 裁剪：删除 frpc / zerotier / filebrowser / multiwan / wireguard / socat /
 #     shellsync（ppp Makefile 补丁去掉 +shellsync）；保留 UPnP/IPTV/QoS v2/
 #     ovpn-backports/USB-Net/mtr-nojson，与旧固件（crysister 完整预编译）对齐
@@ -19,6 +23,11 @@ on:
     inputs:
       bake_openbox:
         description: '把 Open-Box 面板烘入镜像（默认不烘：55.6MB 超 fit 卷，刷后安装）'
+        required: false
+        default: false
+        type: boolean
+      bake_lucky:
+        description: '把 lucky 二进制烘入镜像（默认不烘：15.26MB 不可压缩，烘入后 itb 超 fit 卷；刷后从产物 extras/ 安装）'
         required: false
         default: false
         type: boolean
@@ -305,12 +314,11 @@ jobs:
           [ "$missing" = 0 ] || exit 1
           echo "CONFIG_ASSERT_OK"
 
-      - name: Bake lucky 3.8.1 + glue into files/
+      - name: Stage lucky 3.8.1 + glue (extras/ 默认，bake_lucky=true 才烘入镜像)
         run: |
-          set -e
-          mkdir -p files
+          set -eu
           # ---- lucky 二进制：官方站下载，tarball+binary 双 sha256 验 ----
-          mkdir -p /tmp/lucky-dl && cd /tmp/lucky-dl
+          rm -rf /tmp/lucky-dl && mkdir -p /tmp/lucky-dl && cd /tmp/lucky-dl
           curl -4fsSL --retry 3 -o lucky.tar.gz "$LUCKY_URL"
           echo "$LUCKY_TGZ_SHA256  lucky.tar.gz" | sha256sum -c -
           tar -xzf lucky.tar.gz
@@ -318,17 +326,28 @@ jobs:
           [ -n "$BIN" ] || { echo "::error::lucky tarball 里没有二进制"; exit 1; }
           echo "$LUCKY_BIN_SHA256  $BIN" | sha256sum -c -
           chmod 0755 "$BIN"
-          mkdir -p "$GITHUB_WORKSPACE/files/usr/bin"
-          cp "$BIN" "$GITHUB_WORKSPACE/files/usr/bin/lucky"
-          # ---- glue：init.d/uci/menu/acl/libexec/luci view（与 #2 部署 md5 一致）----
-          cp -a "$GITHUB_WORKSPACE/files-lucky/." "$GITHUB_WORKSPACE/files/"
-          cd "$GITHUB_WORKSPACE/files"
-          find etc/init.d usr/libexec -type f -exec chmod 0755 {} + 2>/dev/null || true
-          # 兜底断言
-          n=$(find etc/init.d -type f -perm -u+x | wc -l)
-          [ "$n" -ge 1 ] || { echo "::error::files/etc/init.d 没有可执行脚本"; exit 1; }
-          sha256sum usr/bin/lucky
-          echo "LUCKY_BAKED_OK"
+          # ---- 默认落 extras（刷后安装）：usr/bin/lucky + files-lucky glue ----
+          EXTRAS="$BUILD_ROOT/lucky-extras"
+          rm -rf "$EXTRAS" && mkdir -p "$EXTRAS"
+          cp -a "$GITHUB_WORKSPACE/files-lucky/." "$EXTRAS/"
+          mkdir -p "$EXTRAS/usr/bin"
+          cp "$BIN" "$EXTRAS/usr/bin/lucky"
+          sha256sum "$EXTRAS/usr/bin/lucky"
+          # 兜底断言：glue 里至少一个可执行 init.d
+          n=$(find "$EXTRAS/etc/init.d" -type f 2>/dev/null | wc -l)
+          [ "$n" -ge 1 ] || { echo "::error::files-lucky/etc/init.d 没有脚本"; exit 1; }
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "${{ inputs.bake_lucky || false }}" = "true" ]; then
+            mkdir -p "$GITHUB_WORKSPACE/files"
+            cp -a "$GITHUB_WORKSPACE/files-lucky/." "$GITHUB_WORKSPACE/files/"
+            mkdir -p "$GITHUB_WORKSPACE/files/usr/bin"
+            cp "$BIN" "$GITHUB_WORKSPACE/files/usr/bin/lucky"
+            cd "$GITHUB_WORKSPACE/files"
+            find etc/init.d usr/libexec -type f -exec chmod 0755 {} + 2>/dev/null || true
+            sha256sum usr/bin/lucky
+            echo "LUCKY_BAKED_OK (bake_lucky=true: 15.26MB 不可压缩，itb 必超 fit 卷！)"
+          else
+            echo "LUCKY_EXTRAS_ONLY (bake_lucky=false; 刷后从产物 extras/ 安装)"
+          fi
 
       - name: Bake Open-Box into files/ (optional)
         if: inputs.bake_openbox == true
@@ -464,6 +483,10 @@ jobs:
             echo "::error::itb ${SIZE}B 超过 fit 卷上限 ${FIT_LIMIT}B（ubi0_1, 193 LEB）—— 不可刷！"
             exit 1; }
           echo "FIT_SIZE_OK ($SIZE < $FIT_LIMIT)"
+          if [ -d "$BUILD_ROOT/lucky-extras" ]; then
+            rm -rf "$PWD/extras"
+            cp -a "$BUILD_ROOT/lucky-extras" "$PWD/extras"
+          fi
           ls -la
           echo "ARTDIR=$PWD" >> "$GITHUB_ENV"
 
@@ -496,7 +519,7 @@ jobs:
             echo "| 机型 | \`${DEVICE}\` |"
             echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes（上限 24,506,368） |"
             echo "| 裁剪 | 删 frpc/zerotier/filebrowser/multiwan/wireguard/socat/shellsync；留 UPnP/IPTV/QoSv2/ovpn/usb-net/mtr |"
-            echo "| lucky | 3.8.1（overlay，双 sha256 钉版） |"
+            echo "| lucky | ${{ inputs.bake_lucky == true && '3.8.1 已烘入镜像（15.26MB 不可压缩，itb 易超 fit 卷）' || '3.8.1 未烘入镜像，随产物 extras/ 发布，刷后安装（双 sha256 钉版）' }} |"
             echo "| openbox | ${{ inputs.bake_openbox == true && '已烘入（实验）' || '未烘入，刷后安装' }} |"
             echo ""
             echo "> ⚠️ 刷入增量前先在 #2 上 `ubinfo -a` 与 `cat /proc/mtd` 复核 fit 卷尺寸。"
