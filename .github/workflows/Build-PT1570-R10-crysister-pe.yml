@@ -1,0 +1,495 @@
+name: Build PT1570-R10 crysister PE-only (A2 — PE 单开关 WFO)
+
+# ================================================================
+# 构建 A2（X1）：crysister/rtl9617c-immortalwrt master（taurus target）
+#   PE 单开、WFO 关闭 —— 与构建 A（Build-PT1570-R10-crysister.yml，PE+WFO 全开）
+#   组成单变量实测对比，唯一变量 = kmod-rtl9617c-wfo 有无。
+#   - 其余（机型/lucky/tailscale/openbox 策略）与构建 A 逐项一致
+#   - WFO 关法：profile（target/linux/taurus/image/Makefile 的
+#     RTL9617C_WIFI_PACKAGES）经 DEVICE_PACKAGES select 强制注入，纯 config
+#     的 "# ... is not set" 关不掉；必须在本 workflow 内对上游文件 sed 摘词。
+#     摘词锚点唯一：'kmod-rtw89-8192xbe kmod-rtl9617c-wfo'（行尾）→ 去尾词。
+#   - 依赖链 2026-12-25 实查：wfo→rtw89/firmware 单向依赖；全家族
+#     （pe-offload/qos-v2/luci-pe/luci-pon）零 wfo 反向依赖。摘掉 kmod 后
+#     rtl9617c-wfo-firmware 失去唯一被依赖者自动落选。
+#     wpad-mbedtls + rtw89×2 保留 = 单变量原则（对比 WFO 硬件卸载 vs rtw89 软转发，
+#     不是关掉整个无线）。
+#   - lucky 二进制/配置走 files/ overlay 而非 feed 包：GitHub 上 gdy666/lucky
+#     停在 v3.5.0，3.8.1 只在官方站发布；overlay 可精确钉版。
+#   ⚠️ 跨树刷机提示：crysister 的 SUPPORTED_DEVICES=youhua,pt1570-r10-4ge，
+#     #2（lyq1996 树）board_name=youhua,pt1570-r10，直接 sysupgrade 会被
+#     metadata 拒绝；要么 -F 强刷，要么重走 UBI 重建五步。刷入前须真机核对。
+# ================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      bake_openbox:
+        description: '把 Open-Box 面板烘入镜像（默认不烘：55.6MB 超 fit 卷，刷后安装）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pt1570-crysister-peonly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  FORCE_UNSAFE_CONFIGURE: 1
+  BUILD_ROOT: /workdir
+  # crysister 树跟踪 master（feeds.conf.default 里 rtl9617c feed 也是 ;main），
+  # 不锁 SHA：树一变 SOURCE_HASH 就换，工具链缓存随之失效——这是跟主线的代价。
+  REPO_URL: https://github.com/crysister/rtl9617c-immortalwrt.git
+  SOURCE_REF: master
+  DEVICE: youhua_pt1570_r10_4ge
+  TZ: Asia/Shanghai
+  # lucky 3.8.1：官方站 URL（GitHub 无此版本）；tarball sha256 与官方
+  # checksums.txt 同值；解包二进制 sha256 与 #2 部署版逐字节一致（2026-12-24 验）。
+  LUCKY_URL: https://release.66666.host/v3.8.1/3.8.1_lucky/lucky_3.8.1_Linux_arm64.tar.gz
+  LUCKY_TGZ_SHA256: ba81af2afab7e18b4c403eebaf11dc361ef56282d4912199209db786386293c3
+  LUCKY_BIN_SHA256: 3038f36b38c1b6c7843e5617ba905b70ea1a4c3dcbb666f04678d9122b7f3a22
+  # Open-Box v0.1.526（GitHub Releases；官方 .sha256 文件同值，2026-12-24 验）
+  OPENBOX_URL: https://github.com/liandu2024/Open-Box/releases/download/v0.1.526/open-box-linux-arm64.tar.gz
+  OPENBOX_SHA256: be9aae1afd5f81b3f44ab303c05e60c492954ee4102d18c0ec14e2a338935981
+
+jobs:
+  build:
+    name: crysister / taurus / PT1570-R10-4GE (PE-only, no WFO)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 480
+
+    steps:
+      - name: Checkout build assets
+        uses: actions/checkout@v5
+
+      - name: Line-ending guard (CRLF 不得混入定制层)
+        run: |
+          set -eu
+          bad=$(grep -rlI $'\r' files-lucky configs .github/workflows scripts diy-part1.sh diy-part2.sh 2>/dev/null || true)
+          [ -z "$bad" ] || { echo "::error::CRLF 混入定制层: $bad"; exit 1; }
+          echo "LINE_ENDING_OK"
+
+      # =========================================================
+      # 1. 释放磁盘 + 编译环境（依赖清单与构建 B 一致，已在 24.04 跑通）
+      # =========================================================
+      - name: Free disk space & install build dependencies
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift
+          sudo docker image prune --all --force 2>/dev/null || true
+          sudo apt-get clean
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 8G /swapfile && sudo chmod 600 /swapfile
+          sudo mkswap /swapfile && sudo swapon /swapfile
+
+          sudo apt-get update -yqq
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang clang-18 cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld lld-18 llvm llvm-18 ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+          # feed 内个别包若为 Rust 交叉编译则需要该 target std；无 rustup 时跳过
+          if command -v rustup >/dev/null 2>&1; then
+            rustup target add aarch64-unknown-linux-musl
+          fi
+
+          sudo mkdir -p "$BUILD_ROOT"
+          sudo chown "$USER:$USER" "$BUILD_ROOT"
+          sudo timedatectl set-timezone "$TZ"
+          df -hT / "$BUILD_ROOT"; free -h
+
+      # =========================================================
+      # 2. 克隆 crysister 上游源码
+      # =========================================================
+      - name: Clone crysister source
+        run: |
+          set -e
+          cd "$BUILD_ROOT"
+          git clone "$REPO_URL" --depth=1 -b "$SOURCE_REF" openwrt
+          cd openwrt
+          echo "SOURCE_HASH=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          ln -sfn "$BUILD_ROOT/openwrt" "$GITHUB_WORKSPACE/openwrt"
+
+          # 结构断言：taurus target + R10-4GE profile 必须在
+          # （上游 d9d93162b 已把 target/linux/rtl9617c 改名 target/linux/taurus，
+          #   新布局顶层是 Makefile（BOARD:=taurus），target.mk 只在子目标级）
+          test -f target/linux/taurus/Makefile || {
+            echo "::error::target/linux/taurus/Makefile 不存在（target 布局又变了？）"; exit 1; }
+          test -f target/linux/taurus/generic/target.mk || {
+            echo "::error::target/linux/taurus/generic/target.mk 不存在（子目标布局变了？）"; exit 1; }
+          grep -rq "youhua_pt1570_r10_4ge" target/linux/taurus/image/ || {
+            echo "::error::image 目录里找不到 youhua_pt1570_r10_4ge profile"; exit 1; }
+          echo "source: $(git rev-parse HEAD)"
+
+      # =========================================================
+      # 2.5 X1：从 profile 摘除 kmod-rtl9617c-wfo（PE 单开、关 WFO）
+      # =========================================================
+      - name: "Strip WFO from profile (X1: PE-only)"
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -e
+          MK=target/linux/taurus/image/Makefile
+          test -f "$MK" || { echo "::error::$MK 不存在"; exit 1; }
+          grep -q 'kmod-rtl9617c-wfo' "$MK" || {
+            echo "::error::profile 里找不到 kmod-rtl9617c-wfo（上游改版？）"; exit 1; }
+          # 只摘 kmod-rtl9617c-wfo 一个词（紧随 kmod-rtw89-8192xbe 之后，行尾）；
+          # wpad/rtw89 保留 = 单变量对比（WFO 硬件卸载 vs rtw89 软转发）
+          sed -i 's/kmod-rtw89-8192xbe kmod-rtl9617c-wfo/kmod-rtw89-8192xbe/' "$MK"
+          grep -q 'kmod-rtl9617c-wfo' "$MK" && {
+            echo "::error::kmod-rtl9617c-wfo 未摘干净"; exit 1; }
+          grep -q 'kmod-rtw89-8192xbe' "$MK" || {
+            echo "::error::sed 误伤 kmod-rtw89-8192xbe"; exit 1; }
+          echo "::group::RTL9617C_WIFI_PACKAGES（摘词后）"
+          grep -n 'RTL9617C_WIFI_PACKAGES' -A1 "$MK" || true
+          echo "::endgroup::"
+          echo "WFO_STRIPPED_OK"
+
+      # =========================================================
+      # 3. 缓存：dl + 工具链 + ccache + feeds（前缀 pt1570-crysister- 与构建 A 共用：
+      #    dl 按周直接复用；tc/ccache 精确 key 因 cfg 指纹不同必 miss，
+      #    靠 restore-keys 前缀回捞 A 的缓存，省工具链重编）
+      # =========================================================
+      - name: Resolve cache key
+        id: resolve
+        run: |
+          echo "week=$(date +%Y%W)" >> "$GITHUB_OUTPUT"
+          fp=$(sha256sum "$GITHUB_WORKSPACE/configs/crysister-pt1570-r10-peonly.config" | cut -c1-12)
+          echo "cfg=$fp" >> "$GITHUB_OUTPUT"
+          echo "cache cfg=$fp source=$SOURCE_HASH week=$(date +%Y%W)"
+
+      - name: Restore dl cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.BUILD_ROOT }}/openwrt/dl
+          key: pt1570-crysister-dl-${{ steps.resolve.outputs.week }}
+          restore-keys: pt1570-crysister-dl-
+
+      - name: Restore toolchain & host tools cache
+        id: tc_restore
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: |
+            ${{ env.BUILD_ROOT }}/openwrt/staging_dir/host
+            ${{ env.BUILD_ROOT }}/openwrt/staging_dir/toolchain-*
+            ${{ env.BUILD_ROOT }}/openwrt/build_dir/toolchain-*
+          key: pt1570-crysister-tc-${{ env.SOURCE_HASH }}-${{ steps.resolve.outputs.cfg }}
+          restore-keys: |
+            pt1570-crysister-tc-${{ env.SOURCE_HASH }}-
+
+      - name: Restore ccache
+        id: ccache_restore
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: |
+            ${{ env.BUILD_ROOT }}/openwrt/.ccache
+            ${{ env.BUILD_ROOT }}/openwrt/staging_dir/ccache
+            ~/.ccache
+          key: pt1570-crysister-ccache-${{ env.SOURCE_HASH }}-${{ steps.resolve.outputs.cfg }}
+          restore-keys: |
+            pt1570-crysister-ccache-${{ env.SOURCE_HASH }}-
+
+      - name: Restore feeds cache
+        id: feeds_restore
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.BUILD_ROOT }}/openwrt/feeds
+          key: pt1570-crysister-feeds-${{ env.SOURCE_HASH }}
+          restore-keys: pt1570-crysister-feeds-
+
+      # =========================================================
+      # 4. feeds → submodule 自愈 → 配置 → overlay
+      # =========================================================
+      - name: Update and install feeds
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -e
+          # feeds 缓存保存的是 chmod 收敛后的工作树——git 视角=模式变更=脏。
+          # 上游 feed 一更新同名文件，update 的 pull 就会拒合并（构建 B run 51601492016 实锤）。
+          # update 前先归零：checkout 恢复内容，core.fileMode 让 git 无视模式差异；
+          # chmod 收敛在 update/install 之后还会再做一遍，语义不丢。
+          for d in feeds/*/; do
+            if [ -e "$d/.git" ]; then
+              git -C "$d" config core.fileMode false 2>/dev/null || true
+              git -C "$d" checkout -- . 2>/dev/null || true
+            fi
+          done
+          ./scripts/feeds update -a
+          # rtl9617c feed 是"submodule 聚合仓"：12 个组件各自是独立 git 仓库。
+          # git clone 不遵守 submodule.recurse，feeds update 只 pull 不 init——
+          # 冷克隆和旧 feeds 缓存（restore-keys 前缀回捞）都可能只剩空目录。
+          # 必须显式展开，否则 defconfig 会把 PE/WFO/pon 的包静默丢光。
+          for f in rtl9617c rtl9617c_toys; do
+            if [ -f "feeds/$f/.gitmodules" ]; then
+              echo "::group::submodule init: $f"
+              git -C "feeds/$f" submodule update --init --depth 1
+              echo "::endgroup::"
+            fi
+          done
+          ./scripts/feeds install -a
+          # 权限收敛（rpcd 拒绝 world-writable handler）
+          chmod -R go-w feeds/luci feeds/packages 2>/dev/null || true
+          find feeds/luci -path '*/root/usr/share/rpcd/ucode/*' -type f -exec chmod 0755 {} + 2>/dev/null || true
+          find feeds/luci -path '*/root/usr/share/rpcd/acl.d/*.json' -type f -exec chmod 0644 {} + 2>/dev/null || true
+          # feed 索引断言：install -a 会把 feed 包 symlink 进 package/feeds/<feed>/，
+          # 按 symlink 存在性断言比 `feeds list`（列的是 feed 名非包名，run
+          # 51603560322 实锤 install 成功后仍被旧断言误杀）可靠。
+          test -e package/feeds/rtl9617c/rtl9617c-pe-offload || {
+            echo "::error::package/feeds/rtl9617c/rtl9617c-pe-offload 不存在（submodule 未展开？）"
+            ls package/feeds/ 2>/dev/null || true
+            ls package/feeds/rtl9617c/ 2>/dev/null || true
+            exit 1; }
+          echo "FEEDS_OK"
+
+      - name: Load config (crysister-pt1570-r10-peonly.config)
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -e
+          rm -f .config
+          cat "$GITHUB_WORKSPACE/configs/crysister-pt1570-r10-peonly.config" > .config
+          make defconfig
+          # 断言 1：PE/无线/LuCI 关键符号必须全部落进 .config（wfo 除外，见断言 2）；
+          # wpad+rtw89×2 必须在 = 单变量保证（对比的是卸载方式，不是关无线）
+          missing=0
+          for sym in \
+            CONFIG_TARGET_DEVICE_taurus_generic_DEVICE_youhua_pt1570_r10_4ge \
+            CONFIG_PACKAGE_rtl9617c-pe-offload \
+            CONFIG_PACKAGE_rtl9617c-pon-control \
+            CONFIG_PACKAGE_luci-app-rtl9617c-pe \
+            CONFIG_PACKAGE_luci-app-rtl9617c-pon \
+            CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2 \
+            CONFIG_PACKAGE_luci-app-rtl9617c-status-temp \
+            CONFIG_PACKAGE_wpad-mbedtls \
+            CONFIG_PACKAGE_kmod-rtw89-8852ce \
+            CONFIG_PACKAGE_kmod-rtw89-8192xbe \
+            CONFIG_PACKAGE_tailscale \
+            CONFIG_PACKAGE_luci-app-tailscale-community \
+            CONFIG_PACKAGE_luci-theme-argon \
+            CONFIG_PACKAGE_firewall4 \
+            CONFIG_PACKAGE_kmod-tun; do
+            if ! grep -qx "${sym}=y" .config; then
+              echo "::error::defconfig 丢失 ${sym}（包不存在或依赖断了？）"
+              missing=1
+            fi
+          done
+          # 断言 2：WFO 必须真正缺席（sed 已摘 select，defconfig 后应为 not set）
+          grep -qx '# CONFIG_PACKAGE_kmod-rtl9617c-wfo is not set' .config || {
+            echo "::error::kmod-rtl9617c-wfo 仍被选中（sed 摘词失败或被 select 顶回？）"; missing=1; }
+          grep -qx '# CONFIG_PACKAGE_rtl9617c-wfo-firmware is not set' .config || {
+            echo "::error::rtl9617c-wfo-firmware 仍在（依赖摘除不彻底？）"; missing=1; }
+          grep -qx 'CONFIG_PACKAGE_dnsmasq=y' .config || { echo "::error::dnsmasq 不在"; missing=1; }
+          grep -q '^CONFIG_PACKAGE_dnsmasq-full=y' .config && { echo "::error::dnsmasq-full 混入"; missing=1; }
+          [ "$missing" = 0 ] || exit 1
+          echo "CONFIG_ASSERT_OK (PE-only: wfo absent, wifi soft stack present)"
+
+      - name: Bake lucky 3.8.1 + glue into files/
+        run: |
+          set -e
+          mkdir -p files
+          # ---- lucky 二进制：官方站下载，tarball+binary 双 sha256 验 ----
+          mkdir -p /tmp/lucky-dl && cd /tmp/lucky-dl
+          curl -4fsSL --retry 3 -o lucky.tar.gz "$LUCKY_URL"
+          echo "$LUCKY_TGZ_SHA256  lucky.tar.gz" | sha256sum -c -
+          tar -xzf lucky.tar.gz
+          BIN=$(find . -maxdepth 3 -type f -name lucky | head -1)
+          [ -n "$BIN" ] || { echo "::error::lucky tarball 里没有二进制"; exit 1; }
+          echo "$LUCKY_BIN_SHA256  $BIN" | sha256sum -c -
+          chmod 0755 "$BIN"
+          mkdir -p "$GITHUB_WORKSPACE/files/usr/bin"
+          cp "$BIN" "$GITHUB_WORKSPACE/files/usr/bin/lucky"
+          # ---- glue：init.d/uci/menu/acl/libexec/luci view（与 #2 部署 md5 一致）----
+          cp -a "$GITHUB_WORKSPACE/files-lucky/." "$GITHUB_WORKSPACE/files/"
+          cd "$GITHUB_WORKSPACE/files"
+          find etc/init.d usr/libexec -type f -exec chmod 0755 {} + 2>/dev/null || true
+          # 兜底断言
+          n=$(find etc/init.d -type f -perm -u+x | wc -l)
+          [ "$n" -ge 1 ] || { echo "::error::files/etc/init.d 没有可执行脚本"; exit 1; }
+          sha256sum usr/bin/lucky
+          echo "LUCKY_BAKED_OK"
+
+      - name: Bake Open-Box into files/ (optional)
+        if: inputs.bake_openbox == true
+        run: |
+          set -e
+          mkdir -p /tmp/ob-x && cd /tmp/ob-x
+          curl -4fsSL --retry 3 -o ob.tar.gz "$OPENBOX_URL"
+          echo "$OPENBOX_SHA256  ob.tar.gz" | sha256sum -c -
+          tar -xzf ob.tar.gz
+          # 包结构：panel/{server,dist} + bin/{mihomo,sing-box,openbox-panel} +
+          #         openwrt/{initd,luci,bin}（install.sh 从裸目录引用，无顶层壳）
+          if [ "$(find . -maxdepth 1 -mindepth 1 | wc -l)" = 1 ] && [ -z "$(find . -maxdepth 1 -type f)" ]; then
+            d=$(find . -mindepth 1 -maxdepth 1 -type d | head -1)
+            echo "包内有顶层目录: $d，下钻"
+            mkdir -p ../pkg && cp -a "$d"/. ../pkg/ && cd ../pkg
+          fi
+          INSTALL="$GITHUB_WORKSPACE/files/opt/open-box"
+          mkdir -p "$INSTALL"
+          cp -a . "$INSTALL/"
+          rm -rf "$INSTALL/debian"
+          # init.d + LuCI 文件落到系统路径（与 install.sh 1214-1230 行同构）
+          cp -a openwrt/initd/openbox openwrt/initd/openbox-panel "$GITHUB_WORKSPACE/files/etc/init.d/"
+          chmod 0755 "$GITHUB_WORKSPACE/files/etc/init.d/openbox" "$GITHUB_WORKSPACE/files/etc/init.d/openbox-panel"
+          mkdir -p "$GITHUB_WORKSPACE/files/www/luci-static/resources/view/openbox"
+          cp -a openwrt/luci/htdocs/luci-static/resources/view/openbox/. \
+                "$GITHUB_WORKSPACE/files/www/luci-static/resources/view/openbox/"
+          mkdir -p "$GITHUB_WORKSPACE/files/usr/share/luci/menu.d" "$GITHUB_WORKSPACE/files/usr/share/rpcd/acl.d"
+          cp -a openwrt/luci/root/usr/share/luci/menu.d/luci-app-openbox.json \
+                "$GITHUB_WORKSPACE/files/usr/share/luci/menu.d/"
+          cp -a openwrt/luci/root/usr/share/rpcd/acl.d/luci-app-openbox.json \
+                "$GITHUB_WORKSPACE/files/usr/share/rpcd/acl.d/"
+          # 面板端口 3036 + direct 渠道（install.sh 同款）
+          mkdir -p "$INSTALL/data"
+          echo 3036 > "$INSTALL/data/panel-port"
+          echo direct > "$INSTALL/data/channel"
+          chmod 0755 "$INSTALL/bin/"* 2>/dev/null || true
+          mkdir -p "$GITHUB_WORKSPACE/files/usr/bin"
+          ln -sf /opt/open-box/openwrt/bin/open-box "$GITHUB_WORKSPACE/files/usr/bin/open-box"
+          echo "OPENBOX_BAKED_OK (注意 itb 尺寸！)"
+
+      - name: Save feeds cache
+        if: steps.feeds_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.BUILD_ROOT }}/openwrt/feeds
+          key: pt1570-crysister-feeds-${{ env.SOURCE_HASH }}
+
+      # =========================================================
+      # 5. 编译
+      # =========================================================
+      - name: Download sources
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          make package/base-files/clean >/dev/null 2>&1 || true
+          make download -j"$(( $(nproc) * 4 ))"
+
+      - name: Compile the firmware
+        id: compile
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -o pipefail
+          LOG="$GITHUB_WORKSPACE/build.log"
+          : > "$LOG"
+          JOBS=$(( $(nproc) + 2 ))
+          echo "make -j$JOBS (nproc=$(nproc))"
+          if make -j"$JOBS" 2>&1 | tee -a "$LOG"; then
+            echo "PARALLEL_BUILD_OK=True"
+          elif make -j1 V=s 2>&1 | tee -a "$LOG"; then
+            echo "SERIAL_BUILD_OK=True"
+          else
+            echo "::group::BUILD FAILED - last 120 lines"
+            tail -n 120 "$LOG"
+            echo "::endgroup::"
+            grep -E 'Error [0-9]|^make(\[[0-9]+\])?: \*\*\*|error:|No such file|No space left|Killed|undefined reference' "$LOG" \
+              | tail -n 8 | tr -d '\r' | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+            exit 1
+          fi
+          echo "status=success" >> "$GITHUB_OUTPUT"
+          df -hT /
+
+      - name: Save dl cache
+        if: success()
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.BUILD_ROOT }}/openwrt/dl
+          key: pt1570-crysister-dl-${{ steps.resolve.outputs.week }}
+
+      - name: Save toolchain & host tools cache
+        if: steps.compile.outputs.status == 'success' && steps.tc_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            ${{ env.BUILD_ROOT }}/openwrt/staging_dir/host
+            ${{ env.BUILD_ROOT }}/openwrt/staging_dir/toolchain-*
+            ${{ env.BUILD_ROOT }}/openwrt/build_dir/toolchain-*
+          key: pt1570-crysister-tc-${{ env.SOURCE_HASH }}-${{ steps.resolve.outputs.cfg }}
+
+      - name: Save ccache
+        if: steps.compile.outputs.status == 'success' && steps.ccache_restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: |
+            ${{ env.BUILD_ROOT }}/openwrt/.ccache
+            ${{ env.BUILD_ROOT }}/openwrt/staging_dir/ccache
+            ~/.ccache
+          key: pt1570-crysister-ccache-${{ env.SOURCE_HASH }}-${{ steps.resolve.outputs.cfg }}
+
+      # =========================================================
+      # 6. 产物整理 + fit 卷容量告警 + 上传
+      # =========================================================
+      - name: Collect artifacts & size guard
+        if: steps.compile.outputs.status == 'success'
+        run: |
+          set -e
+          cd "$BUILD_ROOT"/openwrt/bin/targets/*/*
+          rm -rf packages
+          ITB=$(find . -name "*${DEVICE}-squashfs-sysupgrade*.itb" | head -1)
+          [ -n "$ITB" ] || {
+            echo "::error::没找到 ${DEVICE} 的 squashfs-sysupgrade.itb"
+            find . -name '*.itb' || true
+            exit 1; }
+          SIZE=$(stat -c%s "$ITB")
+          echo "ITB_SIZE=$SIZE" >> "$GITHUB_ENV"
+          echo "sysupgrade.itb = $SIZE bytes ($((SIZE/1024/1024)) MB)"
+          # #2 的 UBI fit 卷实测尺寸未知（设备不可达），推算 ~55-60M。
+          # 超 52M 先行告警：真刷之前必须在 #2 上读 UBI 实际尺寸。
+          [ "$SIZE" -lt 52000000 ] || echo "::warning::itb ${SIZE}B 已超 52M 预警线（fit 卷推算 ~55-60M），刷入前必须核卷"
+          ls -la
+          echo "ARTDIR=$PWD" >> "$GITHUB_ENV"
+
+      - name: Upload firmware artifact
+        if: steps.compile.outputs.status == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-crysister-peonly-${{ env.DEVICE }}
+          path: ${{ env.ARTDIR }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-crysister-peonly-build-log
+          path: build.log
+          retention-days: 14
+
+      - name: Summary
+        if: steps.compile.outputs.status == 'success'
+        run: |
+          {
+            echo "## 构建 A2（crysister PE 单开 / 关 WFO）产物"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "|---|---|"
+            echo "| 源码 | crysister/rtl9617c-immortalwrt @ \`${SOURCE_HASH}\` (master) |"
+            echo "| 机型 | \`${DEVICE}\` |"
+            echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes |"
+            echo "| PE 卸载 | rtl9617c-pe-offload + kmod-rtl9617c-pe（与构建 A 相同） |"
+            echo "| WFO | 已摘除（image/Makefile sed 摘词，本构建唯一变量） |"
+            echo "| 无线软栈 | wpad-mbedtls + rtw89×2（保留，软转发路径） |"
+            echo "| lucky | 3.8.1（overlay，双 sha256 钉版） |"
+            echo "| openbox | ${{ inputs.bake_openbox == true && '已烘入（实验）' || '未烘入，刷后安装' }} |"
+            echo ""
+            echo "> 单变量对比：与构建 A 唯一差异 = kmod-rtl9617c-wfo 有无。"
+            echo ""
+            echo "> ⚠️ 跨树刷机：crysister SUPPORTED_DEVICES=youhua,pt1570-r10-4ge，"
+            echo "> #2 board_name=youhua,pt1570-r10，直接 sysupgrade 会被拒；"
+            echo "> 需 -F 或重走 UBI 重建五步，刷入前先在 #2 读 fit 卷实际尺寸。"
+          } >> "$GITHUB_STEP_SUMMARY"
