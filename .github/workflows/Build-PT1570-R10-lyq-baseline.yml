@@ -298,6 +298,12 @@ jobs:
           LOG="$GITHUB_WORKSPACE/build.log"
           : > "$LOG"
           JOBS=$(( $(nproc) + 2 ))
+          # 修法 B (2026-12-27)：feed pon-control 的 cargo 探测 staging 优先，
+          # 而 openwrt master 的 tools/rust 只装 host std（aarch64-musl cross std
+          # 归 libstd-rust 包，本构建不编）→ staging rustc 必 E0463。
+          # 强制走 rustup cargo（其 target std 已由上方 rustup 步骤装好），
+          # 与 crysister 绿路径一致（Makefile 第 8 行 ?= 见环境变量即让位）。
+          export RTL9617C_CARGO="$HOME/.cargo/bin/cargo"
           echo "make -j$JOBS (nproc=$(nproc))"
           if make -j"$JOBS" 2>&1 | tee -a "$LOG"; then
             echo "PARALLEL_BUILD_OK=True"
