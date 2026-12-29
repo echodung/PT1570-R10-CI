@@ -4,8 +4,9 @@ name: Build PT1570-R10 lyq baseline (基线对照)
 # 构建 lyq 基线：lyq1996/rtl9617c-openwrt @ refactor（vanilla OpenWrt 底座）
 #   用途：#1 A/B 试验台基线（用户 2026-12-27 拍板）。
 #   - 单机型 youhua_pt1570_r10_4ge（profile 自带 PE+WFO+PON+WiFi 硬件全家）
-#   - 包集对齐 #2 现役 A3（除 argon→bootstrap、无 zram、无 tailscale/lucky/
-#     openbox——三件刷后手装，与 #2 安装方式一致），归因口径=纯"树差异"
+#   - 包集对齐 #2 现役 A3（除 argon→bootstrap、无 tailscale/lucky/
+#     openbox——三件刷后手装，与 #2 安装方式一致），归因口径=纯"树差异"；
+#   - zram swap 12-29 起烘入（12-27 两次 OOM 定案，对齐现役 A3-zram 血统）
 #   - 注意：lyq 树 feeds 全部 git.openwrt.org 官方源锁 SHA + crysister
 #     rtl9617c feed（;main 跟随）。他的 CI（11-09）全 failure 且无 releases，
 #     现成固件不存在——基线必须自烘。
@@ -239,6 +240,8 @@ jobs:
             CONFIG_PACKAGE_luci-app-rtl9617c-pon \
             CONFIG_PACKAGE_luci-app-rtl9617c-status-temp \
             CONFIG_PACKAGE_kmod-tun \
+            CONFIG_PACKAGE_kmod-zram \
+            CONFIG_PACKAGE_zram-swap \
             CONFIG_PACKAGE_firewall4 \
             CONFIG_PACKAGE_kmod-nf-flow \
             CONFIG_PACKAGE_miniupnpd-nftables \
@@ -260,8 +263,6 @@ jobs:
           # 必须不在 .config 的（shellsync 若被 feed 拉起也在这拦）
           for sym in \
             CONFIG_PACKAGE_tailscale \
-            CONFIG_PACKAGE_kmod-zram \
-            CONFIG_PACKAGE_zram-swap \
             CONFIG_PACKAGE_shellsync; do
             if grep -qx "${sym}=y" .config; then
               echo "::error::defconfig 不应选中 ${sym}（基线不烘清单）"
@@ -378,10 +379,11 @@ jobs:
           MAN=$(find . -maxdepth 1 -name '*.manifest' | head -1)
           [ -n "$MAN" ] || { echo "::error::没找到 manifest"; exit 1; }
           for p in rtl9617c-pe-offload kmod-rtl9617c-wfo rtl9617c-pon-control \
-                   wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe kmod-tun firewall4; do
+                   wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe kmod-tun \
+                   kmod-zram zram-swap firewall4; do
             grep -q "^${p} - " "$MAN" || { echo "::error::manifest 缺 ${p}（硬件功能不满血）"; exit 1; }
           done
-          for p in tailscale kmod-zram zram-swap; do
+          for p in tailscale; do
             grep -q "^${p} - " "$MAN" && { echo "::error::manifest 混入 ${p}（基线不烘清单）"; exit 1; } || true
           done
           ls -la
@@ -416,8 +418,8 @@ jobs:
             echo "| 机型 | \`${DEVICE}\`（SUPPORTED_DEVICES 与 #1 board_name 一致，sysupgrade 无需 -F） |"
             echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes（上限 24,506,368） |"
             echo "| 硬件栈 | PE offload + WFO + pon-control + wpad-mbedtls + rtw89 双芯片（profile 包组） |"
-            echo "| 烘入 | luci(bootstrap 主题，vanilla feed 无 argon) + UPnP/IPTV/QoSv2/ovpn/usb-net/mtr + 诊断工具 |"
-            echo "| 不烘 | tailscale / lucky / openbox（刷后手装，与 #2 同方式）；zram（对齐 #2 现态无 swap） |"
+            echo "| 烘入 | luci(bootstrap 主题，vanilla feed 无 argon) + UPnP/IPTV/QoSv2/ovpn/usb-net/mtr + zram swap + 诊断工具 |"
+            echo "| 不烘 | tailscale / lucky / openbox（刷后手装，与 #2 同方式） |"
             echo ""
             echo "> 对比方法：刷入 #1 → 手装 open-box+lucky+tailscale → 与 #2（crysister A3 + 同栈）比 RSS/used。"
           } >> "$GITHUB_STEP_SUMMARY"
