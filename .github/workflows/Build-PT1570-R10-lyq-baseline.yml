@@ -50,10 +50,15 @@ env:
   DEBIAN_FRONTEND: noninteractive
   FORCE_UNSAFE_CONFIGURE: 1
   BUILD_ROOT: /workdir
-  # lyq 树跟踪 refactor（"Under heavy development"），不锁 SHA：树一变
-  # SOURCE_HASH 就换，工具链缓存随之失效——跟主线的代价，与 crysister 线同。
+  # lyq 树跟踪 refactor（"Under heavy development"）：SOURCE_SHA 为空则跟分支头，
+  # 树一变 SOURCE_HASH 就换，工具链缓存随之失效——跟主线的代价，与 crysister 线同。
+  # 2026-12-30 钉 c77a06d（run#7 绿点）：refactor 头 a8b9bb6 的 mac80211/rtw89 patch
+  # 系列改了内核侧 WFO ABI（account_ni_tx_ack→account_ni_tx_airtime、wfo_tx_info 删
+  # .port），crysister feed 的 rtl9617c-wfo kmod 未跟上 → 编译必炸（run#8 实锤）。
+  # lyq/crysister 两边同步后把本值置空 '' 解钉，回到跟分支。
   REPO_URL: https://github.com/lyq1996/rtl9617c-openwrt.git
   SOURCE_REF: refactor
+  SOURCE_SHA: c77a06d0a47b5c8033d351eb96cba05a27e05eb5
   DEVICE: youhua_pt1570_r10_4ge
   TZ: Asia/Shanghai
   # ---- run#8 烘入钉版（2026-12-30 验；改动任一值前先重验 sha256）----
@@ -125,6 +130,12 @@ jobs:
           cd "$BUILD_ROOT"
           git clone "$REPO_URL" --depth=1 -b "$SOURCE_REF" openwrt
           cd openwrt
+          if [ -n "$SOURCE_SHA" ]; then
+            # 钉版（SOURCE_SHA 非空）：fetch 完整 SHA 后 detach——GitHub 支持按
+            # 完整 SHA fetch 可达对象。空值=跟 SOURCE_REF 分支头。
+            git fetch --depth=1 origin "$SOURCE_SHA"
+            git checkout --detach FETCH_HEAD
+          fi
           echo "SOURCE_HASH=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
           ln -sfn "$BUILD_ROOT/openwrt" "$GITHUB_WORKSPACE/openwrt"
 
