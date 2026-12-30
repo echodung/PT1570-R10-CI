@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# pamsguard — WAN 自愈阶梯服务 (probe → ifdown/ifup wan → epon_deregister → reboot)
+# 打包版(12-30): 本体 /usr/libexec/pamsguard.sh(固件 squashfs 只读);
+#   旋钮/marker 在 /root/pamsguard/(overlay,sysupgrade 保留配置幸存)。
+# canonical copy: PAMS-Infra deploy/pamsguard.initd(199.1 手工部署版同源)
+START=99
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance pamsguard
+    procd_set_param command /bin/sh /usr/libexec/pamsguard.sh
+    procd_set_param respawn 3600 5 0
+    procd_set_param stdout 0
+    procd_set_param stderr 0
+    procd_close_instance
+}

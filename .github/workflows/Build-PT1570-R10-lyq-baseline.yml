@@ -5,7 +5,8 @@ name: Build PT1570-R10 lyq baseline (基线对照)
 #   用途：#1 A/B 试验台基线（用户 2026-12-27 拍板）。
 #   - 单机型 youhua_pt1570_r10_4ge（profile 自带 PE+WFO+PON+WiFi 硬件全家）
 #   - 包集对齐 #2 现役 A3（argon 12-29 拍板由 CI 烘入=jerrykuku master
-#     clone 进 package/ 顶层；无 tailscale/lucky/
+#     clone 进 package/ 顶层；pt1570-pamsguard 12-30 拍板由 CI 烘入=
+#     本仓库 package/pt1570-pamsguard；无 tailscale/lucky/
 #     openbox——三件刷后手装，与 #2 安装方式一致），归因口径=纯"树差异"；
 #   - zram swap 12-29 起烘入（12-27 两次 OOM 定案，对齐现役 A3-zram 血统）
 #   - 注意：lyq 树 feeds 全部 git.openwrt.org 官方源锁 SHA + crysister
@@ -228,6 +229,28 @@ jobs:
           echo "argon: $(git -C package/luci-theme-argon rev-parse --short HEAD)"
           echo "ARGON_CLONED=True"
 
+      # =========================================================
+      # 4.6 pamsguard WAN 自愈阶梯：本仓库 package/ 拷进构建树顶层
+      #     （buildroot 自动扫描 package/ 顶层含 Makefile 的目录；
+      #      构建树是独立 clone，不带本仓库的 package/，必须 cp）
+      # =========================================================
+      - name: Install pt1570-pamsguard package (from CI repo)
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -e
+          rm -rf package/pt1570-pamsguard
+          cp -r "$GITHUB_WORKSPACE/package/pt1570-pamsguard" package/
+          test -f package/pt1570-pamsguard/Makefile || {
+            echo "::error::pt1570-pamsguard/Makefile 不存在"; exit 1; }
+          test -f package/pt1570-pamsguard/files/pamsguard.sh || {
+            echo "::error::pamsguard.sh 缺失"; exit 1; }
+          test -f package/pt1570-pamsguard/files/pamsguard.initd || {
+            echo "::error::pamsguard.initd 缺失"; exit 1; }
+          grep -q '/usr/libexec/pamsguard.sh' \
+            package/pt1570-pamsguard/files/pamsguard.initd || {
+            echo "::error::initd command 未指向 /usr/libexec/pamsguard.sh"; exit 1; }
+          echo "PAMSGUARD_INSTALLED=True"
+
       - name: Load config (lyq-pt1570-r10-baseline.config)
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
         run: |
@@ -258,6 +281,7 @@ jobs:
             CONFIG_PACKAGE_luci \
             CONFIG_PACKAGE_luci-ssl \
             CONFIG_PACKAGE_luci-theme-argon \
+            CONFIG_PACKAGE_pt1570-pamsguard \
             CONFIG_PACKAGE_uhttpd \
             CONFIG_PACKAGE_luci-i18n-base-zh-cn \
             CONFIG_PACKAGE_luci-app-rtl9617c-pe \
@@ -404,7 +428,8 @@ jobs:
           [ -n "$MAN" ] || { echo "::error::没找到 manifest"; exit 1; }
           for p in rtl9617c-pe-offload kmod-rtl9617c-wfo rtl9617c-pon-control \
                    wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe kmod-tun \
-                   kmod-zram zram-swap firewall4 luci-theme-argon; do
+                   kmod-zram zram-swap firewall4 luci-theme-argon \
+                   pt1570-pamsguard; do
             grep -q "^${p} - " "$MAN" || { echo "::error::manifest 缺 ${p}（硬件功能不满血）"; exit 1; }
           done
           for p in tailscale; do
@@ -442,7 +467,7 @@ jobs:
             echo "| 机型 | \`${DEVICE}\`（SUPPORTED_DEVICES 与 #1 board_name 一致，sysupgrade 无需 -F） |"
             echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes（上限 24,506,368） |"
             echo "| 硬件栈 | PE offload + WFO + pon-control + wpad-mbedtls + rtw89 双芯片（profile 包组） |"
-            echo "| 烘入 | luci(argon 主题=jerrykuku master，vanilla feed 无此包) + UPnP/IPTV/QoSv2/ovpn/usb-net/mtr + zram swap + 诊断工具 |"
+            echo "| 烘入 | luci(argon 主题=jerrykuku master，vanilla feed 无此包) + UPnP/IPTV/QoSv2/ovpn/usb-net/mtr + zram swap + pamsguard WAN 自愈阶梯（自研包 pt1570-pamsguard） + 诊断工具 |"
             echo "| 不烘 | tailscale / lucky / openbox（刷后手装，与 #2 同方式） |"
             echo ""
             echo "> 对比方法：刷入 #1 → 手装 open-box+lucky+tailscale → 与 #2（crysister A3 + 同栈）比 RSS/used。"
