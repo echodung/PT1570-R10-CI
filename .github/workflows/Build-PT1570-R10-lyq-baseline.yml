@@ -2,23 +2,38 @@ name: Build PT1570-R10 lyq baseline (基线对照)
 
 # ================================================================
 # 构建 lyq 基线：lyq1996/rtl9617c-openwrt @ refactor（vanilla OpenWrt 底座）
-#   用途：#1 A/B 试验台基线（用户 2026-12-27 拍板）。
+#   用途：#1 A/B 试验台基线（2026-12-27 拍板）→ run#8 起为全功能基线
+#   （12-30 拍板：openbox+lucky+tailscale 全部烘入——解开"#1 sysupgrade
+#    疗法 vs 生产栈蒸发"死结：烘入件住 squashfs 只读区，重刷原地复活，
+#    配置照常回灌；PEB121 复发时刷此版=疗法+栈保全一石二鸟）。
 #   - 单机型 youhua_pt1570_r10_4ge（profile 自带 PE+WFO+PON+WiFi 硬件全家）
-#   - 包集对齐 #2 现役 A3（argon 12-29 拍板由 CI 烘入=jerrykuku master
-#     clone 进 package/ 顶层；pt1570-pamsguard 12-30 拍板由 CI 烘入=
-#     本仓库 package/pt1570-pamsguard；无 tailscale/lucky/
-#     openbox——三件刷后手装，与 #2 安装方式一致），归因口径=纯"树差异"；
+#   - 包集：
+#     · argon 12-29 烘入（jerrykuku master clone 进 package/ 顶层）
+#     · pt1570-pamsguard 12-30 烘入（本仓库 package/pt1570-pamsguard）
+#     · tailscale 烘入：官方 packages feed 包；feed 钉版 1.104.6 在聋病带
+#       （12-30 定案 1.102.x/1.104.x 引擎接不住新鲜 WG 握手，1.106.x 愈），
+#       CI 覆写 PKG_VERSION/HASH 到上游 master 的 1.106.7（4.7 步，幂等）
+#     · lucky 3.8.1 烘入：官方站 tarball+binary 双 sha256 钉版，
+#       glue=本仓库 files-lucky/（4.8 步）
+#     · open-box v0.1.526 烘入：GitHub Releases sha256 钉版，内含
+#       mihomo+sing-box 核心，落 /opt/open-box（4.9 步；data//etc/ 运行时
+#       由 init.d/面板 mkdir，overlayfs 落 upper 可写——squashfs 只读无碍）
 #   - zram swap 12-29 起烘入（12-27 两次 OOM 定案，对齐现役 A3-zram 血统）
 #   - 注意：lyq 树 feeds 全部 git.openwrt.org 官方源锁 SHA + crysister
 #     rtl9617c feed（;main 跟随）。他的 CI（11-09）全 failure 且无 releases，
 #     现成固件不存在——基线必须自烘。
-#   - 不做 lucky/openbox/tailscale extras（首烘求简；刷后安装可复用
-#     artA3z1/extras 或后续加步骤）。
 #   - ppp Makefile 的 +shellsync 补丁改条件式：vanilla 树无此依赖，sed no-op；
 #     若 feed 意外把 shellsync 拉进 .config，断言会拦下。
-#   - 尺寸硬门槛：itb < 24,506,368 B（#1 UBI fit 卷实测 = 193 LEB，与 #2 同）
+#   - 尺寸硬门槛：itb < 134,217,728 B（128MiB）。fit 卷=dynamic 随镜像建
+#     （12-30 定案：193LEB/24.5MB 是旧刷入遗痕+旧保守 guard，非物理上限，
+#     U-Boot 34MB 实证可刷；128MiB 门保 rootfs_data ≥ ~100MiB，#1 good
+#     1959 PEB 账）。预期 run#8 itb ~110-120MB（openbox 三执行体 125MB
+#     裸压 xz 后 ~60-70MB），rootfs_data 仍余 ~125MiB。
 #   ⚠️ 刷入提示：SUPPORTED_DEVICES youhua,pt1570-r10-4ge 与 #1 现役
 #     board_name 一致，sysupgrade 无需 -F；跨树（A3→lyq）刷前仍先 --test。
+#     ⚠️ keep-settings sysupgrade 会把 #1 overlay 上的手装 /opt/open-box
+#     原样留下并遮住烘入拷贝（overlayfs upper 优先）——#1 换血需 -n 刷
+#     +配置回灌（clone2.tar.gz），或先 rm -rf /opt/open-box 再 keep 刷。
 # ================================================================
 
 on:
@@ -41,6 +56,14 @@ env:
   SOURCE_REF: refactor
   DEVICE: youhua_pt1570_r10_4ge
   TZ: Asia/Shanghai
+  # ---- run#8 烘入钉版（2026-12-30 验；改动任一值前先重验 sha256）----
+  # lucky 3.8.1：官方站（GitHub 停在 3.5.0）；tarball 与官方二进制双 sha256
+  LUCKY_URL: https://release.66666.host/v3.8.1/3.8.1_lucky/lucky_3.8.1_Linux_arm64.tar.gz
+  LUCKY_TGZ_SHA256: ba81af2afab7e18b4c403eebaf11dc361ef56282d4912199209db786386293c3
+  LUCKY_BIN_SHA256: 3038f36b38c1b6c7843e5617ba905b70ea1a4c3dcbb666f04678d9122b7f3a22
+  # Open-Box v0.1.526：GitHub Releases（官方 .sha256 同值，2026-12-30 复验）
+  OPENBOX_URL: https://github.com/liandu2024/Open-Box/releases/download/v0.1.526/open-box-linux-arm64.tar.gz
+  OPENBOX_SHA256: be9aae1afd5f81b3f44ab303c05e60c492954ee4102d18c0ec14e2a338935981
 
 jobs:
   build:
@@ -251,6 +274,153 @@ jobs:
             echo "::error::initd command 未指向 /usr/libexec/pamsguard.sh"; exit 1; }
           echo "PAMSGUARD_INSTALLED=True"
 
+      # =========================================================
+      # 4.7 tailscale 聋病带排雷：feed 钉版 1.104.6 → 覆写 1.106.7
+      #     （12-30 定案：1.102.x/1.104.x wireguard-go 引擎接不住新鲜 WG
+      #      握手，disco pong 通 rx=0；1.106.x 愈。#1 现役 1.104.1 即聋。）
+      #     上游 openwrt/packages master=1.106.7，两版 Makefile 仅
+      #     PKG_VERSION/HASH 两行差；feeds update 每次会 checkout 回钉版，
+      #     故此步幂等（已覆写→跳过；是钉版→sed；其他→报错人工复核）。
+      # =========================================================
+      - name: Override tailscale feed 1.104.6 -> 1.106.7 (聋病带排雷)
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -e
+          TS_MK=feeds/packages/net/tailscale/Makefile
+          test -f "$TS_MK" || { echo "::error::$TS_MK 不存在（feed 结构变了？）"; exit 1; }
+          NEW_VER='PKG_VERSION:=1.106.7'
+          NEW_HASH='PKG_HASH:=2d94275c1370e6cf1e759fb292ba2b9907cf96de53094b9af19b12ae52abc38e'
+          if grep -qx "$NEW_VER" "$TS_MK" && grep -qx "$NEW_HASH" "$TS_MK"; then
+            echo "TS_ALREADY_OVERRIDDEN（缓存态已是 1.106.7）"
+          elif grep -qx 'PKG_VERSION:=1.104.6' "$TS_MK"; then
+            sed -i -e 's|^PKG_VERSION:=1\.104\.6$|PKG_VERSION:=1.106.7|' \
+                   -e 's|^PKG_HASH:=.*$|'"$NEW_HASH"'|' "$TS_MK"
+            grep -qx "$NEW_VER" "$TS_MK" || { echo "::error::sed 后 PKG_VERSION 不符"; exit 1; }
+            grep -qx "$NEW_HASH" "$TS_MK" || { echo "::error::sed 后 PKG_HASH 不符"; exit 1; }
+            echo "TS_OVERRIDDEN 1.104.6 -> 1.106.7"
+          else
+            echo "::group::tailscale Makefile 当前版本行"
+            grep -n '^PKG_VERSION' "$TS_MK"
+            echo "::endgroup::"
+            echo "::error::feed tailscale 既非 1.104.6 也非 1.106.7——上游动了，人工复核再跑"
+            exit 1
+          fi
+          test -e package/feeds/packages/tailscale || {
+            echo "::error::package/feeds/packages/tailscale 索引缺失"; exit 1; }
+          echo "TAILSCALE_READY"
+
+      # =========================================================
+      # 4.8 lucky 3.8.1 烘入 files/：官方站 tarball + 官方二进制双 sha256
+      #     （GitHub 停在 3.5.0，官方站 release.66666.host 才有新版；
+      #      glue=本仓库 files-lucky/，无凭据，run#5 手装同物）
+      # =========================================================
+      - name: Bake lucky 3.8.1 into files/ (双 sha256 钉版)
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -e
+          test -d "$GITHUB_WORKSPACE/files-lucky" || {
+            echo "::error::files-lucky/ 缺失（CI 仓结构变了？）"; exit 1; }
+          DL=/tmp/lucky-dl
+          rm -rf "$DL" && mkdir -p "$DL"
+          curl -4fsSL --retry 3 -o "$DL/lucky.tar.gz" "$LUCKY_URL"
+          echo "$LUCKY_TGZ_SHA256  $DL/lucky.tar.gz" | sha256sum -c -
+          tar -xzf "$DL/lucky.tar.gz" -C "$DL"
+          BIN=$(find "$DL" -type f -name lucky | head -1)
+          [ -n "$BIN" ] || { echo "::error::tarball 里没找到 lucky 二进制"; exit 1; }
+          echo "$LUCKY_BIN_SHA256  $BIN" | sha256sum -c -
+          BAKED="$BUILD_ROOT/openwrt/files"
+          rm -rf "$BAKED" && mkdir -p "$BAKED"
+          cp -a "$GITHUB_WORKSPACE/files-lucky/." "$BAKED/"
+          mkdir -p "$BAKED/usr/bin"
+          cp -f "$BIN" "$BAKED/usr/bin/lucky"
+          # 权限收敛（rpcd 拒 world-writable handler，uhttpd 同）
+          find "$BAKED/etc/init.d" "$BAKED/usr/libexec" -type f -exec chmod 0755 {} +
+          find "$BAKED/etc/config" "$BAKED/usr/share/luci" "$BAKED/usr/share/rpcd" \
+               "$BAKED/www" -type f -exec chmod 0644 {} +
+          chmod 0755 "$BAKED/usr/bin/lucky"
+          echo "$LUCKY_BIN_SHA256  $BAKED/usr/bin/lucky" | sha256sum -c -
+          du -sh "$BAKED"
+          echo "LUCKY_BAKED_OK"
+
+      # =========================================================
+      # 4.9 Open-Box v0.1.526 烘入 files/：整包落 /opt/open-box
+      #     （内含 mihomo 58M + sing-box 42M + openbox-panel 25M，不单独烘；
+      #      tarball 无 data//etc/——运行时目录由 init.d/uci-defaults 首启
+      #      mkdir，overlayfs 落 upper 可写，squashfs 只读无碍，12-30 实检）
+      # =========================================================
+      - name: Bake Open-Box v0.1.526 into files/ (mihomo+sing-box 随包)
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -e
+          DL=/tmp/ob-dl
+          rm -rf "$DL" && mkdir -p "$DL"
+          # 注意 -L：GitHub release 302 到 objects.githubusercontent.com，不带 -L 落 0 字节
+          curl -4fsSL --retry 3 -o "$DL/ob.tar.gz" "$OPENBOX_URL"
+          echo "$OPENBOX_SHA256  $DL/ob.tar.gz" | sha256sum -c -
+          # tarball 无顶层包装目录（顶层即安装根），必须解进专用子目录
+          X="$DL/tarball"
+          mkdir -p "$X"
+          tar -xzf "$DL/ob.tar.gz" -C "$X"
+          rm -rf "$X/debian"
+          # 结构断言：安装根=顶层（bin/panel/openwrt+meta 等）
+          for d in bin panel openwrt; do
+            test -d "$X/$d" || { echo "::error::tarball 缺 $d/（结构变了？）"; exit 1; }
+          done
+          for f in meta.json COPYRIGHT.md LICENSE update.sh uninstall.sh; do
+            test -f "$X/$f" || { echo "::error::tarball 缺 $f"; exit 1; }
+          done
+          # 权限收敛（毛坯 tarball 掩码不稳；rpcd/uhttpd 拒 world-writable）
+          find "$X/bin" "$X/openwrt/bin" "$X/openwrt/initd" -type f -exec chmod 0755 {} +
+          find "$X/panel" -type f -exec chmod 0644 {} +
+          chmod 0755 "$X/update.sh" "$X/uninstall.sh"
+          chmod 0644 "$X/meta.json" "$X/COPYRIGHT.md" "$X/LICENSE"
+          BAKED="$BUILD_ROOT/openwrt/files"
+          INSTALL="$BAKED/opt/open-box"
+          rm -rf "$INSTALL" && mkdir -p "$INSTALL"
+          cp -a "$X/." "$INSTALL/"
+          # LuCI glue：init.d ×2 + view + menu/acl + lua controller（与 #1 手装版同物）
+          mkdir -p "$BAKED/etc/init.d" "$BAKED/www/luci-static/resources/view/openbox" \
+                   "$BAKED/usr/share/luci/menu.d" "$BAKED/usr/share/rpcd/acl.d" \
+                   "$BAKED/usr/lib/lua/luci/controller" "$BAKED/usr/bin"
+          cp -f "$X/openwrt/initd/openbox"       "$BAKED/etc/init.d/openbox"
+          cp -f "$X/openwrt/initd/openbox-panel" "$BAKED/etc/init.d/openbox-panel"
+          chmod 0755 "$BAKED/etc/init.d/openbox" "$BAKED/etc/init.d/openbox-panel"
+          cp -f "$X/openwrt/luci/htdocs/luci-static/resources/view/openbox/main.js" \
+                "$BAKED/www/luci-static/resources/view/openbox/main.js"
+          cp -f "$X/openwrt/luci/root/usr/share/luci/menu.d/luci-app-openbox.json" \
+                "$BAKED/usr/share/luci/menu.d/"
+          cp -f "$X/openwrt/luci/root/usr/share/rpcd/acl.d/luci-app-openbox.json" \
+                "$BAKED/usr/share/rpcd/acl.d/"
+          cp -f "$X/openwrt/luci/root/usr/lib/lua/luci/controller/openbox_compat.lua" \
+                "$BAKED/usr/lib/lua/luci/controller/"
+          find "$BAKED/usr/share" "$BAKED/usr/lib/lua" "$BAKED/www" -type f -exec chmod 0644 {} +
+          ln -sf /opt/open-box/openwrt/bin/open-box "$BAKED/usr/bin/open-box"
+          # tarball 不应带运行时目录（静态件进只读区，data//etc/ 首启落 upper）
+          [ ! -e "$INSTALL/data" ] || { echo "::error::tarball 意外带 data/"; exit 1; }
+          [ ! -e "$INSTALL/etc" ]  || { echo "::error::tarball 意外带 etc/"; exit 1; }
+          # 首启种子：panel 端口 3036（对齐 #1 现役，缺省 2026）+ channel direct
+          # + 三服务自启（files/ overlay 的 init.d 不会自动 enable，必须显式）
+          mkdir -p "$BAKED/etc/uci-defaults"
+          cat > "$BAKED/etc/uci-defaults/99-openbox-firstboot" <<'FIRSTBOOT'
+          #!/bin/sh
+          # run#8 首启种子（uci-defaults 执行后自删；幂等，已有配置不动）
+          mkdir -p /opt/open-box/data
+          [ -s /opt/open-box/data/panel-port ] || echo 3036 > /opt/open-box/data/panel-port
+          [ -s /opt/open-box/data/channel ]   || echo direct > /opt/open-box/data/channel
+          [ -x /etc/init.d/openbox ]       && /etc/init.d/openbox enable
+          [ -x /etc/init.d/openbox-panel ] && /etc/init.d/openbox-panel enable
+          [ -x /etc/init.d/lucky ]         && /etc/init.d/lucky enable
+          exit 0
+          FIRSTBOOT
+          chmod 0755 "$BAKED/etc/uci-defaults/99-openbox-firstboot"
+          # 终验：三执行体可执行 + mihomo sha256（tarball 自带官方值 meta.json）
+          test -x "$INSTALL/bin/mihomo" || { echo "::error::bin/mihomo 缺失"; exit 1; }
+          test -x "$INSTALL/bin/sing-box" || { echo "::error::bin/sing-box 缺失"; exit 1; }
+          test -x "$INSTALL/bin/openbox-panel" || { echo "::error::bin/openbox-panel 缺失"; exit 1; }
+          echo "220f20c9ee64811ca47f3403c3327c15c2a944084888be4f0f7ef1ad353487f2  $INSTALL/bin/mihomo" | sha256sum -c -
+          du -sh "$INSTALL" "$BAKED"
+          echo "OPENBOX_BAKED_OK"
+
       - name: Load config (lyq-pt1570-r10-baseline.config)
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
         run: |
@@ -288,6 +458,7 @@ jobs:
             CONFIG_PACKAGE_luci-app-rtl9617c-pon \
             CONFIG_PACKAGE_luci-app-rtl9617c-status-temp \
             CONFIG_PACKAGE_kmod-tun \
+            CONFIG_PACKAGE_tailscale \
             CONFIG_PACKAGE_kmod-zram \
             CONFIG_PACKAGE_zram-swap \
             CONFIG_PACKAGE_firewall4 \
@@ -308,9 +479,9 @@ jobs:
               missing=1
             fi
           done
-          # 必须不在 .config 的（shellsync 若被 feed 拉起也在这拦）
+          # 必须不在 .config 的（shellsync 若被 feed 拉起在这拦；
+          # tailscale 自 run#8 起转正烘入，移出负向清单）
           for sym in \
-            CONFIG_PACKAGE_tailscale \
             CONFIG_PACKAGE_shellsync; do
             if grep -qx "${sym}=y" .config; then
               echo "::error::defconfig 不应选中 ${sym}（基线不烘清单）"
@@ -416,9 +587,11 @@ jobs:
           SIZE=$(stat -c%s "$ITB")
           echo "ITB_SIZE=$SIZE" >> "$GITHUB_ENV"
           echo "sysupgrade.itb = $SIZE bytes ($((SIZE/1024/1024)) MB)"
-          # UBI fit 卷实测上限（#1 ubinfo：193 LEB × 126976 = 24,506,368 B）。
-          # 超限 FIT 刷写必败 → 硬失败。
-          FIT_LIMIT=24506368
+          # fit 卷=dynamic 随镜像建（12-30 定案：旧 ubinfo 193LEB/24.5MB 是
+          # 旧刷入遗痕+旧保守 guard，非物理上限，U-Boot 34MB 实证可刷）。
+          # 128MiB 门：openbox 三执行体 ~125MB 裸压 xz 后 itb 预期 ~110-120MB，
+          # 同时保 rootfs_data ≥ ~125MiB（#1 good 1959 PEB 账）。超限硬失败。
+          FIT_LIMIT=134217728
           [ "$SIZE" -lt "$FIT_LIMIT" ] || {
             echo "::error::itb ${SIZE}B 超过 fit 卷上限 ${FIT_LIMIT}B —— 不可刷！"
             exit 1; }
@@ -429,11 +602,8 @@ jobs:
           for p in rtl9617c-pe-offload kmod-rtl9617c-wfo rtl9617c-pon-control \
                    wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe kmod-tun \
                    kmod-zram zram-swap firewall4 luci-theme-argon \
-                   pt1570-pamsguard; do
-            grep -q "^${p} - " "$MAN" || { echo "::error::manifest 缺 ${p}（硬件功能不满血）"; exit 1; }
-          done
-          for p in tailscale; do
-            grep -q "^${p} - " "$MAN" && { echo "::error::manifest 混入 ${p}（基线不烘清单）"; exit 1; } || true
+                   pt1570-pamsguard tailscale; do
+            grep -q "^${p} - " "$MAN" || { echo "::error::manifest 缺 ${p}（硬件功能/烘入件不满血）"; exit 1; }
           done
           ls -la
           echo "ARTDIR=$PWD" >> "$GITHUB_ENV"
@@ -465,10 +635,10 @@ jobs:
             echo "|---|---|"
             echo "| 源码 | lyq1996/rtl9617c-openwrt @ \`${SOURCE_HASH}\` (refactor) |"
             echo "| 机型 | \`${DEVICE}\`（SUPPORTED_DEVICES 与 #1 board_name 一致，sysupgrade 无需 -F） |"
-            echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes（上限 24,506,368） |"
+            echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes（上限 134,217,728=128MiB，fit 卷 dynamic 随镜像建） |"
             echo "| 硬件栈 | PE offload + WFO + pon-control + wpad-mbedtls + rtw89 双芯片（profile 包组） |"
-            echo "| 烘入 | luci(argon 主题=jerrykuku master，vanilla feed 无此包) + UPnP/IPTV/QoSv2/ovpn/usb-net/mtr + zram swap + pamsguard WAN 自愈阶梯（自研包 pt1570-pamsguard） + 诊断工具 |"
-            echo "| 不烘 | tailscale / lucky / openbox（刷后手装，与 #2 同方式） |"
+            echo "| 烘入 | luci(argon 主题) + UPnP/IPTV/QoSv2/ovpn/usb-net/mtr + zram swap + pamsguard WAN 自愈阶梯 + 诊断工具 + tailscale 1.106.7（聋病带排雷，feed 覆写） + lucky 3.8.1（官方站双 sha256） + Open-Box v0.1.526（内含 mihomo+sing-box，落 /opt/open-box，panel 3036） |"
+            echo "| 不烘 | shellsync（基线负向清单拦） |"
             echo ""
-            echo "> 对比方法：刷入 #1 → 手装 open-box+lucky+tailscale → 与 #2（crysister A3 + 同栈）比 RSS/used。"
+            echo "> 对比方法：刷入 #1（-n 刷 + clone2.tar.gz 配置回灌，防 overlay 手装 /opt/open-box 遮蔽）→ 开箱即全功能，无需手装三件。"
           } >> "$GITHUB_STEP_SUMMARY"
