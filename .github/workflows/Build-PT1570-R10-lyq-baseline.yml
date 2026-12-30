@@ -20,8 +20,9 @@ name: Build PT1570-R10 lyq baseline (基线对照)
 #       由 init.d/面板 mkdir，overlayfs 落 upper 可写——squashfs 只读无碍）
 #   - zram swap 12-29 起烘入（12-27 两次 OOM 定案，对齐现役 A3-zram 血统）
 #   - 注意：lyq 树 feeds 全部 git.openwrt.org 官方源锁 SHA + crysister
-#     rtl9617c feed（;main 跟随）。他的 CI（11-09）全 failure 且无 releases，
-#     现成固件不存在——基线必须自烘。
+#     rtl9617c feed 钉 r26（RTL9617C_FEED_SHA，12-30 定案：feed r27 超前于
+#     lyq 内核 ABI，须与 SOURCE_SHA c77a06d 配对使用）。他的 CI（11-09）全
+#     failure 且无 releases，现成固件不存在——基线必须自烘。
 #   - ppp Makefile 的 +shellsync 补丁改条件式：vanilla 树无此依赖，sed no-op；
 #     若 feed 意外把 shellsync 拉进 .config，断言会拦下。
 #   - 尺寸硬门槛：itb < 134,217,728 B（128MiB）。fit 卷=dynamic 随镜像建
@@ -52,13 +53,17 @@ env:
   BUILD_ROOT: /workdir
   # lyq 树跟踪 refactor（"Under heavy development"）：SOURCE_SHA 为空则跟分支头，
   # 树一变 SOURCE_HASH 就换，工具链缓存随之失效——跟主线的代价，与 crysister 线同。
-  # 2026-12-30 钉 c77a06d（run#7 绿点）：refactor 头 a8b9bb6 的 mac80211/rtw89 patch
-  # 系列改了内核侧 WFO ABI（account_ni_tx_ack→account_ni_tx_airtime、wfo_tx_info 删
-  # .port），crysister feed 的 rtl9617c-wfo kmod 未跟上 → 编译必炸（run#8 实锤）。
-  # lyq/crysister 两边同步后把本值置空 '' 解钉，回到跟分支。
+  # 2026-12-30 钉 c77a06d（run#7 绿点）。run#9 翻案：c77a06d 内核头本就是
+  # account_ni_tx_airtime/无 .port，跑 #8 时同报错 → 真因是 crysister feed 12-30 09:20
+  # 把 rtl9617c-wfo bump 到 r27（用 account_ni_tx_ack/.port，在等一个 lyq 尚未推的内核）；
+  # r26（b136438）才配 c77a06d。lyq 推进内核 ABI 后两边一起动，再解钉回跟分支。
   REPO_URL: https://github.com/lyq1996/rtl9617c-openwrt.git
   SOURCE_REF: refactor
   SOURCE_SHA: c77a06d0a47b5c8033d351eb96cba05a27e05eb5
+  # rtl9617c feed 钉 r26（b136438，run#7 绿点）：scripts/feeds 对 ^commit 形式在缓存命中时
+  # 跳过 update（"don't update the feed"），冷克隆走 init_commit（fetch 该 SHA+checkout）。
+  # feeds 步里再强制 checkout 兜底（见 Update and install feeds）。toys feed 12-22 起未动不钉。
+  RTL9617C_FEED_SHA: b136438dd78605779d085fcec04ab7b18d468c20
   DEVICE: youhua_pt1570_r10_4ge
   TZ: Asia/Shanghai
   # ---- run#8 烘入钉版（2026-12-30 验；改动任一值前先重验 sha256）----
@@ -217,7 +222,20 @@ jobs:
               git -C "$d" checkout -- . 2>/dev/null || true
             fi
           done
+          # rtl9617c feed 钉 r26（env RTL9617C_FEED_SHA，run#7 绿点）：feeds.conf.default
+          # 用 ^<sha> 形式（官方 feeds 同款写法；scripts/feeds 见 commit 即跳过 update）。
+          sed -i "s#^\(src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git\);main#\1^$RTL9617C_FEED_SHA#" feeds.conf.default
+          grep -q "rtl9617c-packages.git^$RTL9617C_FEED_SHA" feeds.conf.default || {
+            echo "::error::feeds.conf.default 钉版 sed 未生效"; grep -n rtl9617c feeds.conf.default; exit 1; }
           ./scripts/feeds update -a
+          # 兜底强制对齐：^commit 在缓存命中时跳过 update、信缓存内容，若缓存里
+          # rtl9617c 停在别的提交（如 r27）这里拉回钉点。submodule 展开由下一步统一做。
+          if [ -d feeds/rtl9617c/.git ] && [ "$(git -C feeds/rtl9617c rev-parse HEAD)" != "$RTL9617C_FEED_SHA" ]; then
+            echo "::group::feed 钉版对齐 rtl9617c -> $RTL9617C_FEED_SHA"
+            git -C feeds/rtl9617c fetch --depth=1 origin "$RTL9617C_FEED_SHA"
+            git -C feeds/rtl9617c checkout "$RTL9617C_FEED_SHA"
+            echo "::endgroup::"
+          fi
           # rtl9617c feed 是"submodule 聚合仓"：feeds update 只 pull 不 init，
           # 冷克隆/旧缓存都可能只剩空目录。必须显式展开，否则 defconfig 会把
           # PE/WFO/pon 的包静默丢光。
