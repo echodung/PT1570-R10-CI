@@ -12,6 +12,9 @@ name: Build PT1570-R10 lyq baseline (基线对照)
 #     omcproxy；config 种子摘 IPTV 栈 + kmod-ovpn-backports；UPnP 保留。
 #     目的=省 SUnreclaim 大头（WiFi 驱动+固件常驻 ~30-50M RAM）+ 闪存 ~10-15M。
 #     负向断言双拦：Load config 步拦 .config，Collect 步拦 manifest。
+#     另烘 199.1 实测内存项（4.9b 步 + 4.10 步尾 + files-memopt/）：
+#     mihomo GOMEMLIMIT=64MiB（init.d 补丁）/ lucky 16MiB（files-lucky）/
+#     conntrack 16384（sysctl overlay）/ zram zstd（target config 片段）。
 #   - 包集：
 #     · argon 12-29 烘入（jerrykuku master clone 进 package/ 顶层）
 #     · pt1570-pamsguard 12-30 烘入（本仓库 package/pt1570-pamsguard）
@@ -461,6 +464,36 @@ jobs:
           echo "OPENBOX_BAKED_OK"
 
       # =========================================================
+      # 4.9b memopt：Open-Box init.d 打 mihomo GOMEMLIMIT 软限 + memopt overlay
+      #     （199.1 实测：64MiB+GOGC75 无 GC 抖动 CPU 12%、RSS 带内；
+      #      覆盖 lib 自动档 472MB 档位 192MiB——封顶突发,稳态 RSS 不变；
+      #      openbox_kernel_mem_env 全文件仅 1 调用点=锚点无歧义；
+      #      overlay=conntrack cap 16384 + zram zstd uci-defaults）
+      # =========================================================
+      - name: Patch openbox init.d GOMEMLIMIT + bake memopt overlay (memopt)
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -e
+          BAKED="$BUILD_ROOT/openwrt/files"
+          INITD="$BAKED/etc/init.d/openbox"
+          test -f "$INITD" || { echo "::error::$INITD 缺失（4.9 未跑？）"; exit 1; }
+          # 断言锚点唯一（tarball 换版若结构变，此步会炸出来而非静默错位）
+          N=$(grep -c '^[[:space:]]*openbox_kernel_mem_env[[:space:]]*$' "$INITD" || true)
+          [ "$N" = "1" ] || { echo "::error::openbox_kernel_mem_env 调用点=$N（期望 1），锚点歧义"; exit 1; }
+          grep -q 'OPENBOX_KERNEL_GOMEMLIMIT=64MiB' "$INITD" || \
+            sed -i '/^[[:space:]]*openbox_kernel_mem_env[[:space:]]*$/a\OPENBOX_KERNEL_GOMEMLIMIT=64MiB' "$INITD"
+          # 插入位置必须在调用点紧后（env 注入块 886-890 在 procd_open_instance 前读该变量）
+          grep -A1 'openbox_kernel_mem_env' "$INITD" | grep -q 'OPENBOX_KERNEL_GOMEMLIMIT=64MiB' || \
+            { echo "::error::GOMEMLIMIT 插入位置不对（不在调用点紧后）"; exit 1; }
+          # memopt overlay：conntrack cap + zram zstd uci-defaults（首启跑一次）
+          test -d "$GITHUB_WORKSPACE/files-memopt/etc" || { echo "::error::files-memopt/ 缺失"; exit 1; }
+          cp -a "$GITHUB_WORKSPACE/files-memopt/." "$BAKED/"
+          test -f "$BAKED/etc/sysctl.d/99-memopt.conf" || { echo "::error::sysctl 99-memopt.conf 未落"; exit 1; }
+          test -f "$BAKED/etc/uci-defaults/99-memopt-zram" || { echo "::error::uci-defaults 99-memopt-zram 未落"; exit 1; }
+          chmod 0755 "$BAKED/etc/uci-defaults/99-memopt-zram"
+          echo "MEMOPT_BAKED_OK"
+
+      # =========================================================
       # 4.10 memopt：sed profile DEVICE_PACKAGES 摘 WiFi 驱动栈 + omcproxy
       #     （.config 摘不掉 DEVICE_PACKAGES——defconfig 按包元数据重选，
       #      必须动 target/linux/taurus/ 源码；pon-control/pe-offload/wfo 保留）
@@ -493,6 +526,20 @@ jobs:
           grep -qE 'rtl9617c-pe-offload' $FILES || { echo "::error::pe-offload 被误摘"; exit 1; }
           grep -qE 'kmod-rtl9617c-wfo' $FILES || { echo "::error::wfo 被误摘"; exit 1; }
           echo "PROFILE_PATCHED_OK"
+          # --- memopt: zram zstd 后端 ---
+          # KERNEL_ZRAM_BACKEND_* 无 Kconfig 注册（Config-kernel.in/other.mk 都没有），
+          # seed .config 设 CONFIG_KERNEL_ZRAM_BACKEND_ZSTD=y 会被 defconfig 剥；
+          # 正路=target 内核片段（合并时 target 覆盖 generic）。
+          # 6.12+ 后端是独立 bool：lzo/lzo-rle 内核 default y 保留做回退，只补 zstd。
+          # taurus config-6.18 已有 CONFIG_ZSTD_COMPRESS=y（select 链就绪）。
+          KF=target/linux/taurus/config-6.18
+          [ -f "$KF" ] || { echo "::error::$KF 不存在"; exit 1; }
+          if ! grep -q '^CONFIG_ZRAM_BACKEND_ZSTD=y' "$KF"; then
+            printf '\n# memopt 2027-01-01: zram zstd backend（运行时经 uci zram_comp_algo=zstd 启用，lzo 保留回退）\nCONFIG_ZRAM_BACKEND_ZSTD=y\nCONFIG_ZRAM_DEF_COMP_ZSTD=y\n' >> "$KF"
+          fi
+          grep -q '^CONFIG_ZRAM_BACKEND_ZSTD=y' "$KF" || { echo "::error::zstd backend 未写入 $KF"; exit 1; }
+          grep -q '^CONFIG_ZRAM_DEF_COMP_ZSTD=y' "$KF" || { echo "::error::zstd DEF_COMP 未写入 $KF"; exit 1; }
+          echo "ZSTD_BAKED_OK"
 
       - name: Load config (lyq-pt1570-r10-baseline.config)
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
@@ -739,6 +786,7 @@ jobs:
             echo "| 硬件栈 | PE offload + WFO + pon-control（memopt：WiFi 驱动栈/IPTV 栈已摘，无无线） |"
             echo "| 烘入 | luci(argon 主题) + UPnP/QoSv2/usb-net/mtr + USB 文件系统（ext4/vfat/exfat/ntfs3 + block-mount，run#11 追加） + zram swap + pamsguard WAN 自愈阶梯 + 诊断工具 + tailscale 1.106.7（聋病带排雷，feed 覆写） + lucky 3.8.1（官方站双 sha256） + Open-Box v0.1.533（内含 mihomo v1.19.36-openbox.38+sing-box，落 /opt/open-box，panel 3036） |"
             echo "| 不烘 | shellsync + WiFi 驱动栈（wpad-mbedtls/kmod-rtw89 全家，4.10 步 profile sed 摘除） + IPTV 栈（omcproxy/msd_lite/udpxy/rtp2httpd/iptv-v2，种子负向清单拦） + kmod-ovpn-backports（run#12 manifest 无 openvpn 用户态=纯死重）——负向断言 Load config + manifest 双拦 |"
+            echo "| memopt 内存项 | mihomo GOMEMLIMIT=64MiB（4.9b 步 init.d 补丁，覆盖 lib 192MiB 自动档；GOGC 75 不变） + lucky GOMEMLIMIT=16MiB（files-lucky init.d，RSS 25.8→18MB） + conntrack max 16384（sysctl 99-memopt.conf，worst-case slab 8.9→4.9MB） + zram zstd 后端（4.10 步 target 片段，uci-defaults 设 zram_comp_algo=zstd，lzo 保留回退）；均为 199.1 run#11 实测无 GC 抖动项 |"
             echo ""
             echo "> 对比方法：刷入 #1（-n 刷 + clone2.tar.gz 配置回灌，防 overlay 手装 /opt/open-box 遮蔽）→ 开箱即全功能，无需手装三件。"
           } >> "$GITHUB_STEP_SUMMARY"

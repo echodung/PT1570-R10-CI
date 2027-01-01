@@ -1,0 +1,10 @@
+#!/bin/sh
+# memopt 2027-01-01: zram backend zstd (kernel CONFIG_ZRAM_BACKEND_ZSTD 烘入 via
+# CI 4.10 步 sed target config 片段; lzo 后端保留做回退)。zram.init 读此键调
+# zramctl --algorithm;开压缩率 ~2x(lzo-rle→zstd),swap 41-67MB 足迹减半。
+[ -f /sys/block/zram0/comp_algorithm ] || exit 0
+case "$(cat /sys/block/zram0/comp_algorithm 2>/dev/null)" in
+  *\[zstd\]*|*"zstd"*) uci -q set system.@system[0].zram_comp_algo='zstd' && uci -q commit system ;;
+  *) logger -t memopt "zram zstd backend absent, keep lzo" ;;
+esac
+exit 0
