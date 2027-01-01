@@ -7,6 +7,11 @@ name: Build PT1570-R10 lyq baseline (基线对照)
 #    疗法 vs 生产栈蒸发"死结：烘入件住 squashfs 只读区，重刷原地复活，
 #    配置照常回灌；PEB121 复发时刷此版=疗法+栈保全一石二鸟）。
 #   - 单机型 youhua_pt1570_r10_4ge（profile 自带 PE+WFO+PON+WiFi 硬件全家）
+#   - memopt 分支（run#13，2027-01-01 拍板）：4.10 步 sed profile DEVICE_PACKAGES
+#     摘除 WiFi 驱动栈（wpad-mbedtls/kmod-rtw89-8852ce/kmod-rtw89-8192xbe）+
+#     omcproxy；config 种子摘 IPTV 栈 + kmod-ovpn-backports；UPnP 保留。
+#     目的=省 SUnreclaim 大头（WiFi 驱动+固件常驻 ~30-50M RAM）+ 闪存 ~10-15M。
+#     负向断言双拦：Load config 步拦 .config，Collect 步拦 manifest。
 #   - 包集：
 #     · argon 12-29 烘入（jerrykuku master clone 进 package/ 顶层）
 #     · pt1570-pamsguard 12-30 烘入（本仓库 package/pt1570-pamsguard）
@@ -455,6 +460,38 @@ jobs:
           du -sh "$INSTALL" "$BAKED"
           echo "OPENBOX_BAKED_OK"
 
+      # =========================================================
+      # 4.10 memopt：sed profile DEVICE_PACKAGES 摘 WiFi 驱动栈 + omcproxy
+      #     （.config 摘不掉 DEVICE_PACKAGES——defconfig 按包元数据重选，
+      #      必须动 target/linux/taurus/ 源码；pon-control/pe-offload/wfo 保留）
+      # =========================================================
+      - name: Patch profile — strip WiFi driver + IPTV proxy (memopt)
+        working-directory: ${{ env.BUILD_ROOT }}/openwrt
+        run: |
+          set -e
+          FILES=$(grep -rlE 'omcproxy|wpad-mbedtls|kmod-rtw89-8852ce|kmod-rtw89-8192xbe' target/linux/taurus/ 2>/dev/null || true)
+          [ -n "$FILES" ] || { echo "::error::target/linux/taurus/ 里找不到 WiFi/IPTV 包组"; exit 1; }
+          grep -rlq 'youhua_pt1570_r10_4ge' target/linux/taurus/image/ || { echo "::error::profile 不在 image/"; exit 1; }
+          echo "::group::profile 包组（patch 前）"
+          grep -nE 'omcproxy|wpad-mbedtls|kmod-rtw89' $FILES
+          echo "::endgroup::"
+          # 逐 token 独立 -e 表达式：每个表达式从行首重扫；共用一个
+          # s///g 会吞相邻 token 的边界空格导致漏摘（sed 坑）
+          for f in $FILES; do
+            sed -i -E \
+              -e 's/(^|[[:space:]])omcproxy([[:space:]]|$)/\1/g' \
+              -e 's/(^|[[:space:]])wpad-mbedtls([[:space:]]|$)/\1/g' \
+              -e 's/(^|[[:space:]])kmod-rtw89-8852ce([[:space:]]|$)/\1/g' \
+              -e 's/(^|[[:space:]])kmod-rtw89-8192xbe([[:space:]]|$)/\1/g' "$f"
+          done
+          if grep -nE 'omcproxy|wpad-mbedtls|rtw89-8852ce|rtw89-8192xbe' $FILES; then
+            echo "::error::profile 包组 sed 未摘净"; exit 1
+          fi
+          grep -qE 'rtl9617c-pon-control' $FILES || { echo "::error::pon-control 被误摘"; exit 1; }
+          grep -qE 'rtl9617c-pe-offload' $FILES || { echo "::error::pe-offload 被误摘"; exit 1; }
+          grep -qE 'kmod-rtl9617c-wfo' $FILES || { echo "::error::wfo 被误摘"; exit 1; }
+          echo "PROFILE_PATCHED_OK"
+
       - name: Load config (lyq-pt1570-r10-baseline.config)
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
         run: |
@@ -478,10 +515,6 @@ jobs:
             CONFIG_PACKAGE_rtl9617c-pe-offload \
             CONFIG_PACKAGE_kmod-rtl9617c-wfo \
             CONFIG_PACKAGE_rtl9617c-pon-control \
-            CONFIG_PACKAGE_omcproxy \
-            CONFIG_PACKAGE_wpad-mbedtls \
-            CONFIG_PACKAGE_kmod-rtw89-8852ce \
-            CONFIG_PACKAGE_kmod-rtw89-8192xbe \
             CONFIG_PACKAGE_luci \
             CONFIG_PACKAGE_luci-ssl \
             CONFIG_PACKAGE_luci-theme-argon \
@@ -499,10 +532,6 @@ jobs:
             CONFIG_PACKAGE_kmod-nf-flow \
             CONFIG_PACKAGE_miniupnpd-nftables \
             CONFIG_PACKAGE_luci-app-upnp \
-            CONFIG_PACKAGE_msd_lite \
-            CONFIG_PACKAGE_udpxy \
-            CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2 \
-            CONFIG_PACKAGE_kmod-ovpn-backports \
             CONFIG_PACKAGE_kmod-usb-net-rndis \
             CONFIG_PACKAGE_kmod-fs-ext4 \
             CONFIG_PACKAGE_kmod-fs-vfat \
@@ -519,10 +548,24 @@ jobs:
               missing=1
             fi
           done
-          # 必须不在 .config 的（shellsync 若被 feed 拉起在这拦；
-          # tailscale 自 run#8 起转正烘入，移出负向清单）
+          # 必须不在 .config 的：shellsync（feed 若拉起在这拦）；
+          # tailscale 自 run#8 起转正烘入，移出负向清单；
+          # memopt 摘除件（profile sed 失效会在这拦死——defconfig 重选
+          # WiFi/IPTV 根符号即报错；只列根符号，传递件由 manifest 步看）
           for sym in \
-            CONFIG_PACKAGE_shellsync; do
+            CONFIG_PACKAGE_shellsync \
+            CONFIG_PACKAGE_wpad-mbedtls \
+            CONFIG_PACKAGE_kmod-rtw89-8852ce \
+            CONFIG_PACKAGE_kmod-rtw89-8192xbe \
+            CONFIG_PACKAGE_omcproxy \
+            CONFIG_PACKAGE_msd_lite \
+            CONFIG_PACKAGE_udpxy \
+            CONFIG_PACKAGE_rtl9617c-iptv-msd \
+            CONFIG_PACKAGE_rtl9617c-iptv-m2u-joiner \
+            CONFIG_PACKAGE_rtp2httpd \
+            CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2 \
+            CONFIG_PACKAGE_luci-i18n-rtl9617c-iptv-v2-zh-cn \
+            CONFIG_PACKAGE_kmod-ovpn-backports; do
             if grep -qx "${sym}=y" .config; then
               echo "::error::defconfig 不应选中 ${sym}（基线不烘清单）"
               missing=1
@@ -640,12 +683,26 @@ jobs:
           MAN=$(find . -maxdepth 1 -name '*.manifest' | head -1)
           [ -n "$MAN" ] || { echo "::error::没找到 manifest"; exit 1; }
           for p in rtl9617c-pe-offload kmod-rtl9617c-wfo rtl9617c-pon-control \
-                   wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe kmod-tun \
+                   kmod-tun \
                    kmod-zram zram-swap firewall4 luci-theme-argon \
                    pt1570-pamsguard tailscale \
                    kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat kmod-fs-ntfs3 block-mount; do
             grep -q "^${p} - " "$MAN" || { echo "::error::manifest 缺 ${p}（硬件功能/烘入件不满血）"; exit 1; }
           done
+          # memopt：摘除件必须不在 manifest（profile sed / 种子失效在这拦死）
+          for p in wpad-mbedtls kmod-rtw89-8852ce kmod-rtw89-8192xbe kmod-rtw89 \
+                   kmod-rtw89-pci kmod-rtw89-8852c kmod-rtw89-8192xb \
+                   omcproxy msd_lite udpxy rtp2httpd rtl9617c-iptv-msd \
+                   rtl9617c-iptv-m2u-joiner luci-app-rtl9617c-iptv-v2 \
+                   kmod-ovpn-backports; do
+            if grep -q "^${p} - " "$MAN"; then
+              echo "::error::manifest 不应含 ${p}（memopt 摘除件复燃）"; exit 1
+            fi
+          done
+          # 传递件观察项（不拦死——luci 状态页链若仍合法拉入，打印留痕）
+          grep -E '^(kmod-mac80211|kmod-cfg80211|wifi-scripts|wireless-regdb|iw|hostapd-common|wpad-basic-mbedtls|libiwinfo|rpcd-mod-iwinfo|ucode-mod-nl80211) - ' "$MAN" \
+            && echo "MEMOPT_INFO: 以上 WiFi 传递件仍在（多为 luci 状态页合法依赖）" \
+            || echo "MEMOPT_INFO: WiFi 传递件零残留"
           ls -la
           echo "ARTDIR=$PWD" >> "$GITHUB_ENV"
 
@@ -677,9 +734,9 @@ jobs:
             echo "| 源码 | lyq1996/rtl9617c-openwrt @ \`${SOURCE_HASH}\` (refactor) |"
             echo "| 机型 | \`${DEVICE}\`（SUPPORTED_DEVICES 与 #1 board_name 一致，sysupgrade 无需 -F） |"
             echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes（上限 134,217,728=128MiB，fit 卷 dynamic 随镜像建） |"
-            echo "| 硬件栈 | PE offload + WFO + pon-control + wpad-mbedtls + rtw89 双芯片（profile 包组） |"
-            echo "| 烘入 | luci(argon 主题) + UPnP/IPTV/QoSv2/ovpn/usb-net/mtr + USB 文件系统（ext4/vfat/exfat/ntfs3 + block-mount，run#11 追加） + zram swap + pamsguard WAN 自愈阶梯 + 诊断工具 + tailscale 1.106.7（聋病带排雷，feed 覆写） + lucky 3.8.1（官方站双 sha256） + Open-Box v0.1.533（内含 mihomo v1.19.36-openbox.38+sing-box，落 /opt/open-box，panel 3036） |"
-            echo "| 不烘 | shellsync（基线负向清单拦） |"
+            echo "| 硬件栈 | PE offload + WFO + pon-control（memopt：WiFi 驱动栈/IPTV 栈已摘，无无线） |"
+            echo "| 烘入 | luci(argon 主题) + UPnP/QoSv2/usb-net/mtr + USB 文件系统（ext4/vfat/exfat/ntfs3 + block-mount，run#11 追加） + zram swap + pamsguard WAN 自愈阶梯 + 诊断工具 + tailscale 1.106.7（聋病带排雷，feed 覆写） + lucky 3.8.1（官方站双 sha256） + Open-Box v0.1.533（内含 mihomo v1.19.36-openbox.38+sing-box，落 /opt/open-box，panel 3036） |"
+            echo "| 不烘 | shellsync + WiFi 驱动栈（wpad-mbedtls/kmod-rtw89 全家，4.10 步 profile sed 摘除） + IPTV 栈（omcproxy/msd_lite/udpxy/rtp2httpd/iptv-v2，种子负向清单拦） + kmod-ovpn-backports（run#12 manifest 无 openvpn 用户态=纯死重）——负向断言 Load config + manifest 双拦 |"
             echo ""
             echo "> 对比方法：刷入 #1（-n 刷 + clone2.tar.gz 配置回灌，防 overlay 手装 /opt/open-box 遮蔽）→ 开箱即全功能，无需手装三件。"
           } >> "$GITHUB_STEP_SUMMARY"
