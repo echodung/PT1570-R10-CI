@@ -469,7 +469,9 @@ jobs:
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
         run: |
           set -e
-          FILES=$(grep -rlE 'omcproxy|wpad-mbedtls|kmod-rtw89-8852ce|kmod-rtw89-8192xbe' target/linux/taurus/ 2>/dev/null || true)
+          # 文件选择也用空格边界锚：驱动源码注释里的 "(omcproxy," 前后是
+          # 括号/逗号，不满足边界就不选（run#13 首炸=fe_mcast_l3.c 注释误入 FILES）
+          FILES=$(grep -rlE '(^|[[:space:]])(omcproxy|wpad-mbedtls|kmod-rtw89-8852ce|kmod-rtw89-8192xbe)([[:space:]]|$)' target/linux/taurus/ 2>/dev/null || true)
           [ -n "$FILES" ] || { echo "::error::target/linux/taurus/ 里找不到 WiFi/IPTV 包组"; exit 1; }
           grep -rlq 'youhua_pt1570_r10_4ge' target/linux/taurus/image/ || { echo "::error::profile 不在 image/"; exit 1; }
           echo "::group::profile 包组（patch 前）"
@@ -484,7 +486,7 @@ jobs:
               -e 's/(^|[[:space:]])kmod-rtw89-8852ce([[:space:]]|$)/\1/g' \
               -e 's/(^|[[:space:]])kmod-rtw89-8192xbe([[:space:]]|$)/\1/g' "$f"
           done
-          if grep -nE 'omcproxy|wpad-mbedtls|rtw89-8852ce|rtw89-8192xbe' $FILES; then
+          if grep -nE '(^|[[:space:]])(omcproxy|wpad-mbedtls|kmod-rtw89-8852ce|kmod-rtw89-8192xbe)([[:space:]]|$)' $FILES; then
             echo "::error::profile 包组 sed 未摘净"; exit 1
           fi
           grep -qE 'rtl9617c-pon-control' $FILES || { echo "::error::pon-control 被误摘"; exit 1; }
