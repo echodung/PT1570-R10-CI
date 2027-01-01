@@ -15,7 +15,7 @@ name: Build PT1570-R10 lyq baseline (基线对照)
 #       CI 覆写 PKG_VERSION/HASH 到上游 master 的 1.106.7（4.7 步，幂等）
 #     · lucky 3.8.1 烘入：官方站 tarball+binary 双 sha256 钉版，
 #       glue=本仓库 files-lucky/（4.8 步）
-#     · open-box v0.1.530 烘入：GitHub Releases sha256 钉版，内含
+#     · open-box v0.1.533 烘入：GitHub Releases sha256 钉版，内含
 #       mihomo+sing-box 核心，落 /opt/open-box（4.9 步；data//etc/ 运行时
 #       由 init.d/面板 mkdir，overlayfs 落 upper 可写——squashfs 只读无碍）
 #   - zram swap 12-29 起烘入（12-27 两次 OOM 定案，对齐现役 A3-zram 血统）
@@ -71,11 +71,13 @@ env:
   LUCKY_URL: https://release.66666.host/v3.8.1/3.8.1_lucky/lucky_3.8.1_Linux_arm64.tar.gz
   LUCKY_TGZ_SHA256: ba81af2afab7e18b4c403eebaf11dc361ef56282d4912199209db786386293c3
   LUCKY_BIN_SHA256: 3038f36b38c1b6c7843e5617ba905b70ea1a4c3dcbb666f04678d9122b7f3a22
-  # Open-Box v0.1.530：GitHub Releases（官方 .sha256 同值，2026-12-31 下载复验；
-  #  meta.json 自带 mihomoSha256 与实算 bin/mihomo 双向核过=8a646e79…，
-  #  v0.1.526→530 纯移动端 UI 抽屉升级，无 breaking；sing-box 1.14.11-openbox-78）
-  OPENBOX_URL: https://github.com/liandu2024/Open-Box/releases/download/v0.1.530/open-box-linux-arm64.tar.gz
-  OPENBOX_SHA256: e2e4a1e7ad7730cfb90c2b10bc09a6f8539b400448da33341b09329370ad26c9
+  # Open-Box v0.1.533：GitHub Releases（官方 .sha256 同值，2027-01-01 下载复验；
+  #  meta.json 自带 mihomoSha256 与实算 bin/mihomo 双向核过=28a77df8…，
+  #  531 关键修复=sing-box auto_redirect 下 IPv6 link-local UDP 命中 DNS 劫持
+  #  致内核崩溃重启(#1172)+Geo 库 2026-12-31 快照；532/533=排错面板按根域名
+  #  分组+临时换节点；533.1 仅 macOS 客户端无 linux 包；sing-box 1.14.11-openbox-79）
+  OPENBOX_URL: https://github.com/liandu2024/Open-Box/releases/download/v0.1.533/open-box-linux-arm64.tar.gz
+  OPENBOX_SHA256: 25f18788af7a64b811e1d0644daa785756f629271a0c86a7f8091476bcc341b5
 
 jobs:
   build:
@@ -374,12 +376,12 @@ jobs:
           echo "LUCKY_BAKED_OK"
 
       # =========================================================
-      # 4.9 Open-Box v0.1.530 烘入 files/：整包落 /opt/open-box
-      #     （内含 mihomo 58M + sing-box 42M + openbox-panel 25M，不单独烘；
+      # 4.9 Open-Box v0.1.533 烘入 files/：整包落 /opt/open-box
+      #     （内含 mihomo 63M + sing-box 42M + openbox-panel 26M，不单独烘；
       #      tarball 无 data//etc/——运行时目录由 init.d/uci-defaults 首启
       #      mkdir，overlayfs 落 upper 可写，squashfs 只读无碍，12-30 实检）
       # =========================================================
-      - name: Bake Open-Box v0.1.530 into files/ (mihomo+sing-box 随包)
+      - name: Bake Open-Box v0.1.533 into files/ (mihomo+sing-box 随包)
         working-directory: ${{ env.BUILD_ROOT }}/openwrt
         run: |
           set -e
@@ -448,8 +450,8 @@ jobs:
           test -x "$INSTALL/bin/mihomo" || { echo "::error::bin/mihomo 缺失"; exit 1; }
           test -x "$INSTALL/bin/sing-box" || { echo "::error::bin/sing-box 缺失"; exit 1; }
           test -x "$INSTALL/bin/openbox-panel" || { echo "::error::bin/openbox-panel 缺失"; exit 1; }
-          # mihomo v1.19.36-openbox.37（v0.1.530 内置；与 meta.json mihomoSha256 双向核对一致）
-          echo "8a646e79b8e0326e42b9c907253c0e06242890d5edcddd80d5e2127cf81d02f8  $INSTALL/bin/mihomo" | sha256sum -c -
+          # mihomo v1.19.36-openbox.38（v0.1.533 内置；与 meta.json mihomoSha256 双向核对一致）
+          echo "28a77df8414a2a83a67fd3ce9367d9d1b0d506699478e00996677cb8d27ee5e3  $INSTALL/bin/mihomo" | sha256sum -c -
           du -sh "$INSTALL" "$BAKED"
           echo "OPENBOX_BAKED_OK"
 
@@ -676,7 +678,7 @@ jobs:
             echo "| 机型 | \`${DEVICE}\`（SUPPORTED_DEVICES 与 #1 board_name 一致，sysupgrade 无需 -F） |"
             echo "| itb 尺寸 | ${ITB_SIZE:-?} bytes（上限 134,217,728=128MiB，fit 卷 dynamic 随镜像建） |"
             echo "| 硬件栈 | PE offload + WFO + pon-control + wpad-mbedtls + rtw89 双芯片（profile 包组） |"
-            echo "| 烘入 | luci(argon 主题) + UPnP/IPTV/QoSv2/ovpn/usb-net/mtr + USB 文件系统（ext4/vfat/exfat/ntfs3 + block-mount，run#11 追加） + zram swap + pamsguard WAN 自愈阶梯 + 诊断工具 + tailscale 1.106.7（聋病带排雷，feed 覆写） + lucky 3.8.1（官方站双 sha256） + Open-Box v0.1.530（内含 mihomo v1.19.36-openbox.37+sing-box，落 /opt/open-box，panel 3036） |"
+            echo "| 烘入 | luci(argon 主题) + UPnP/IPTV/QoSv2/ovpn/usb-net/mtr + USB 文件系统（ext4/vfat/exfat/ntfs3 + block-mount，run#11 追加） + zram swap + pamsguard WAN 自愈阶梯 + 诊断工具 + tailscale 1.106.7（聋病带排雷，feed 覆写） + lucky 3.8.1（官方站双 sha256） + Open-Box v0.1.533（内含 mihomo v1.19.36-openbox.38+sing-box，落 /opt/open-box，panel 3036） |"
             echo "| 不烘 | shellsync（基线负向清单拦） |"
             echo ""
             echo "> 对比方法：刷入 #1（-n 刷 + clone2.tar.gz 配置回灌，防 overlay 手装 /opt/open-box 遮蔽）→ 开箱即全功能，无需手装三件。"
